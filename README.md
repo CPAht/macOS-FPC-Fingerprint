@@ -351,3 +351,122 @@ sudo ./uninstall.sh --purge    # 连加密卷、模板、密码、日志一起�
 ## 许可
 
 MIT。指纹数据、密码、模板**不在本仓库内**，也不会被上传。
+
+---
+
+## 十三、本机控制台（v2.0）
+
+前面那些都是命令行。日常用总不能一直开终端，所以有了 `MiConsole.app`：
+左边导航、右边卡片墙，状态栏常驻一个图标。图标是自绘的指纹 + 深色底，
+不是白图标。
+
+```
+~/Applications/MiConsole.app
+```
+
+### 13.1 为什么它一次密码都不问
+
+最开始控制台的每个按钮都走 `do shell script ... with administrator privileges`，
+点一下弹一次密码框。改成 `sudo -n` + `/etc/sudoers.d/fpc` 白名单之后好一些，
+但那个目录在部分系统上写不进去，于是又退回弹框。
+
+最后改成：**`fpcd` 本来就是 root LaunchDaemon，所有特权动作都让它代劳**。
+图形界面只往 `/var/run/fpcd.sock` 发一行文本，守护进程用 `getpeereid` 确认
+调用者 uid 是 0 或安装时 `-o` 指定的机主，然后 `posix_spawn` 直接 exec，
+**不经过 shell、不接受用户拼接的路径**。
+
+```
+GUI  ──"SYS CLEAN ucache"──►  fpcd（root）
+                                ├─ 校验 uid
+                                ├─ du -sk 先算体积
+                                └─ rm -rf ~/Library/Caches
+     ◄──"OK 423764"───────────┘
+```
+
+装完一整套，除了安装那一次 `sudo`，**日常操作一次密码都不用输**。
+
+### 13.2 系统管理协议
+
+| 请求 | 应答 | 作用 |
+|---|---|---|
+| `SYS STATUS` | `OK fpcd\|1;;loop\|1;;loginwin\|1;;tpl\|20;;vault\|1` | 一屏看全 |
+| `SYS KEXT` | `OK Lilu\|1.7.3\|57;;…` | `kmutil showloaded` 的筛选结果 |
+| `SYS ESP` | `OK /dev/disk0s1\|/Volumes/EFI` | 列出 EFI 分区与挂载点 |
+| `SYS MOUNT <disk>` | `OK <挂载点>` | 挂载 EFI |
+| `SYS UNMOUNT <disk>` | `OK` | 卸载 EFI |
+| `SYS BACKUP` | `OK <目录>\|<文件数>` | 备份模板库 |
+| `SYS CLEAN <目标>` | `OK <KB>` | 见下表 |
+| `SYS ACT <动作> <0/1>` | `OK` | 开关与一次性修复 |
+| `SYS ACT QUERY <动作>` | `OK 0/1` | 查开关状态 |
+| `SYS LOG <路径> <行数>` | `OK <内容>` | 只允许三个白名单日志 |
+
+清理目标：`ucache`（用户缓存）、`lcache`（系统缓存）、`ulogs`、`trash`、
+`diag`（崩溃报告）、`xcode`（DerivedData / 旧 DeviceSupport）、`snap`
+（时间机器本地快照）、`sleepimage`、`syslog`。
+
+动作：`sleep`（关休眠镜像与 standby）、`fastboot`（去掉 boot-args 的 `-v`）、
+`noupdate`（关自动检查）、`gva`（AppleGVA 文件解码）、`purge`、`audio`、
+`camera`、`wifi`、`loginwin`（开机解锁代理开关）、`loop`（常驻布防）、
+`restart_fpcd`。
+
+### 13.3 页面
+
+| 页 | 内容 |
+|---|---|
+| 实时监控 | CPU / 内存 / 网络 / 磁盘，2 秒刷新，只在当前页时采样 |
+| 指纹解锁 | 传感器状态、模板数、验证一次、开机解锁开关、常驻布防 |
+| 硬件与驱动 | 硬件概览 + **驱动自检**（见 13.4） |
+| 清理与空间 | 七个清理项，各自显示能释放多少 |
+| 高级功能 | 睡眠唤醒、精简启动参数、暂停更新、核显解码、内存回收、音频/摄像头/Wi-Fi 修复 |
+| 性能温控 | RyzenAdj 四档（自适应 / 静音 60℃ / 续航 55℃ / 性能 85℃） |
+| EFI 与备份 | 挂载 EFI、备份模板、重置录入 |
+
+### 13.4 驱动自检是怎么判的
+
+它不猜。`fpcd` 以 root 调 `kmutil showloaded --list-only`，按 bundle id 取短名，
+再和一张「这台机器该有什么」的表比对，每项标 `必需 / 推荐 / 可选 / 二选一`：
+
+```
+✅ Lilu                 1.7.3     必需 · 所有补丁的加载器
+✅ NootedRed            1.3.5     必需 · AMD 核显（Cezanne）驱动
+○ WhateverGreen                   二选一 · Intel/AMD 通用显卡补丁
+      修：NootedRed 已接管核显时不要再装，会冲突
+```
+
+统计时**只把「必需」项算作缺失**，所以本机显示「11 项 · 齐全」而不是虚报一堆红叉。
+`WhateverGreen` 和 NootedRed 会抢核显，标成二选一；`itlwm` 和 `AirportItlwm` 同理。
+
+命令行也能出同样的报告，方便贴 issue：
+
+```bash
+~/Applications/MiConsole.app/Contents/MacOS/FpcConsole --kext
+```
+
+### 13.5 和 Stats / Status Trio / MacSense 的关系
+
+参考了它们的信息组织方式（状态栏 + 卡片 + 分页），但**没有把它们的代码复制进来**：
+Stats 是 GPL-2.0，MacSense 是 MIT 但依赖 SwiftUI + 私有传感器接口，
+直接搬进来会和本项目的 MIT 许可、以及「不装 kext」的约束打架。
+所以这一版是自写的：CPU 用 `host_processor_info` 取差值，内存用
+`host_statistics64`，网络用 `getifaddrs` 累加 `if_data`，都不需要额外权限。
+
+真要更细的传感器（风扇转速、电压、功耗曲线）还是建议同时留着 Stats，
+本控制台管的是「能修 / 能清 / 能挂载 / 能切」这些动作。
+
+### 13.6 说清楚做不到的
+
+| 项 | 原因 |
+|---|---|
+| 图形授权框（带挂锁）用指纹 | 走 `SecurityAgent` 私有栈，第三方进程进不去 |
+| FileVault 预启动解锁 | 预启动没有用户态、没有 PAM，只有固件级方案 |
+| 「关闭幻影屏」「原生键盘背光」「键盘触控板接管」 | 分别需要 WindowServer 私有接口、ACPI 补丁、PS2/I2C 驱动，不是运行时开关能解决的 |
+| 大版本更新一键屏蔽 | 现行系统只提供 `softwareupdate --ignore <标签>`，标签随版本变，故降级为「暂停自动检查」 |
+
+### 13.7 构建
+
+```bash
+./build.sh          # 一次产出 fpcd / 各命令行 / FpcEnroll / FpcUnlock / MiConsole
+```
+
+图标由 `src/mkicon.m` 用 CoreGraphics 现画（深色底 + Touch ID 符号 + 橙色主题色），
+构建时生成 `AppIcon.icns` 并写进 bundle，所以不会再出现白图标。

@@ -21,7 +21,7 @@ $CC $CFLAGS -o "$OUT/fpcauth" "$SRC/fpcauth.c"
 echo "   ok"
 
 echo "== 守护进程 =="
-$CC $CFLAGS -o "$OUT/fpcd" "$SRC/fpcd.c" "$SRC/fpcimg.c" -lm
+$CC $CFLAGS -o "$OUT/fpcd" "$SRC/fpcd.c" "$SRC/fpcsys.c" "$SRC/fpcimg.c" -lm
 echo "   ok"
 
 echo "== PAM 模块 =="
@@ -61,6 +61,37 @@ cp "$HERE/FpcEnroll.app/Contents/Info.plist" "$OUT/FpcEnroll.app/Contents/Info.p
 $CC -fobjc-arc $CFLAGS -framework Cocoa \
     -o "$OUT/FpcEnroll.app/Contents/MacOS/FpcEnroll" "$SRC/FpcEnroll.m"
 codesign --force --deep --sign - "$OUT/FpcEnroll.app"
+echo "   ok"
+
+echo "== 本机控制台（三合一）=="
+if ! rm -rf "$OUT/FpcConsole.app" 2>/dev/null; then
+    chown -R "$(id -u):$(id -g)" "$OUT/FpcConsole.app" 2>/dev/null || true
+    rm -rf "$OUT/FpcConsole.app" 2>/dev/null || true
+fi
+mkdir -p "$OUT/FpcConsole.app/Contents/MacOS" "$OUT/FpcConsole.app/Contents/Resources"
+cp "$HERE/FpcConsole.app/Contents/Info.plist" "$OUT/FpcConsole.app/Contents/Info.plist"
+
+# 图标：画 1024 底图 → 组 iconset → iconutil 出 icns
+$CC -fobjc-arc -O2 -mmacosx-version-min=12.0 -arch "$ARCH" \
+    -o "$OUT/mkicon" "$SRC/mkicon.m" -framework Cocoa -framework CoreGraphics
+rm -rf "$OUT/AppIcon.iconset"
+mkdir -p "$OUT/AppIcon.iconset"
+"$OUT/mkicon" "$OUT/AppIcon.iconset" >/dev/null
+for s in 16 32 128 256 512; do
+    d=$((s * 2))
+    cp "$OUT/AppIcon.iconset/icon_$s.png"   "$OUT/AppIcon.iconset/icon_${s}x${s}.png"
+    cp "$OUT/AppIcon.iconset/icon_$d.png"   "$OUT/AppIcon.iconset/icon_${s}x${s}@2x.png"
+done
+cp "$OUT/AppIcon.iconset/icon_512.png" "$OUT/AppIcon.iconset/icon_512x512.png"
+iconutil -c icns "$OUT/AppIcon.iconset" -o "$OUT/FpcConsole.app/Contents/Resources/AppIcon.icns" 2>/dev/null || \
+    cp "$OUT/AppIcon.iconset/icon_512.png" "$OUT/FpcConsole.app/Contents/Resources/AppIcon.icns"
+rm -rf "$OUT/AppIcon.iconset"
+
+# 录入界面以 FPC_EMBEDDED 编进来，它自己不再带 main
+$CC -fobjc-arc $CFLAGS -DFPC_EMBEDDED -framework Cocoa \
+    -o "$OUT/FpcConsole.app/Contents/MacOS/FpcConsole" \
+    "$SRC/FpcConsole.m" "$SRC/FpcEnroll.m"
+codesign --force --deep --sign - "$OUT/FpcConsole.app"
 echo "   ok"
 
 echo "== 完成 =="

@@ -974,8 +974,13 @@ static void drawPrintGlyph(NSRect r, NSColor *color, CGFloat lw)
 
 - (BOOL)windowShouldClose:(NSWindow *)w
 {
+#ifdef FPC_EMBEDDED
+    [w orderOut:nil];      /* 嵌入模式：关窗口只是收起来，不能把整个控制台带走 */
+    return NO;
+#else
     [NSApp terminate:nil];
     return YES;
+#endif
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }
@@ -987,8 +992,18 @@ static void drawPrintGlyph(NSRect r, NSColor *color, CGFloat lw)
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+/* ---------------- 独立运行 / 嵌入控制台 ---------------- */
+
+- (void)showEnrollWindow
+{
+    if (!_win) [self buildUI];
+    [_win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
 @end
 
+#ifndef FPC_EMBEDDED
 static void buildMenu(void)
 {
     NSMenu *bar = [[NSMenu alloc] init];
@@ -1017,3 +1032,13 @@ int main(int argc, const char *argv[])
     }
     return 0;
 }
+#else
+/* 合并进「本机控制台」时，由那边调用这个函数把录入窗口叫出来 */
+static Controller *g_enrollCtl = nil;
+
+void FpcEnrollShowWindow(void)
+{
+    if (!g_enrollCtl) g_enrollCtl = [[Controller alloc] init];
+    [g_enrollCtl showEnrollWindow];
+}
+#endif

@@ -10,6 +10,7 @@
  */
 #include "fpcproto.h"
 #include "fpcimg.h"
+#include "fpcsys.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -984,6 +985,10 @@ static void handle(int fd)
 
     /* 录入 / 模板管理（只有 root 与模板属主可用） */
     if (cmd_control(fd, line, uid)) { close(fd); return; }
+
+    /* 系统管理（清垃圾 / EFI / 驱动 / 开关 / 服务）：同样只认 root 与机主。
+     * 放在这里做的原因见文件头 —— 图形界面从此不需要任何密码。 */
+    if (sys_handle(fd, line, uid, g_owner_uid)) { close(fd); return; }
 
     /* AUTH <等待秒数> [回看秒数]
      *   等待秒数 0 表示"只查现成令牌、立刻返回"，用于 sudo 的零打扰快速命中；

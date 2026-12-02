@@ -1,0 +1,30 @@
+#!/bin/bash
+# fpc-backup —— 把加密卷里的指纹模板复制到用户目录，归用户所有
+# 由本机控制台通过 sudo -n 调用（在 /etc/sudoers.d/fpc 里放行）。
+#
+# 为什么单独做一个脚本：模板目录是 root 700 的加密卷挂载点，
+# 普通用户连列目录都不行；而 `cp` 这种命令放进 sudoers 又太宽。
+
+set -e
+
+USER_NAME="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ]; then
+    USER_NAME="${SUDO_USER:-}"
+fi
+[ -n "$USER_NAME" ] || { echo "找不到机主用户"; exit 1; }
+
+HOME_DIR="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+[ -n "$HOME_DIR" ] || HOME_DIR="/Users/$USER_NAME"
+
+SRC="/private/var/db/fpctid/store/tpl"
+DST="$HOME_DIR/Documents/FPC-模板备份"
+
+[ -d "$SRC" ] || { echo "模板目录不存在：$SRC"; exit 1; }
+
+mkdir -p "$DST"
+cp -a "$SRC/." "$DST"/ 2>/dev/null || cp "$SRC"/*.tpl "$DST"/ 2>/dev/null || true
+chown -R "$USER_NAME" "$DST" 2>/dev/null || true
+
+N=$(ls -1 "$DST" 2>/dev/null | wc -l | tr -d ' ')
+echo "$DST"
+echo "$N"
