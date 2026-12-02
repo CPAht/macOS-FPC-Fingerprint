@@ -7,7 +7,7 @@
 
 ![no kext](https://img.shields.io/badge/kernel%20extension-none-brightgreen)
 ![userland](https://img.shields.io/badge/IOKit%20%2B%20TLS--PSK-userland-blue)
-![macOS](https://img.shields.io/badge/macOS-12%20%E2%80%93%2026-lightgrey)
+![macOS](https://img.shields.io/badge/macOS-12%20%E2%80%93%2015%20tested-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 > 实测机型：小米笔记本 Pro 15 OLED 2021（Ryzen 5 5600H / macOS 15.8.3 / FPC `10a5:9200`）。
