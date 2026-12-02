@@ -967,13 +967,13 @@ typedef NS_ENUM(NSInteger, ItemState) {
 @interface ACPIReport : NSObject
 @property (nonatomic, copy) NSString *cfgPath, *model, *bootargs;
 @property (nonatomic, assign) int hasCfg, acpiEnabled, acpiTotal, kextEnabled, kextTotal;
-@property (nonatomic, strong) NSArray *tables, *nodes, *checks;
+@property (nonatomic, strong) NSArray *tables, *nodes, *checks, *pci;
 + (instancetype)parse:(NSString *)raw;
 @end
 @implementation ACPIReport
 + (instancetype)parse:(NSString *)raw {
     ACPIReport *r = [ACPIReport new];
-    r.tables = @[]; r.nodes = @[]; r.checks = @[];
+    r.tables = @[]; r.nodes = @[]; r.checks = @[]; r.pci = @[];
     NSArray *sec = [(raw ?: @"") componentsSeparatedByString:@"##"];
     if (sec.count) {
         NSArray *first = SplitRecords(sec[0]);
@@ -989,11 +989,13 @@ typedef NS_ENUM(NSInteger, ItemState) {
         for (NSArray *row in SplitRecords(sec[s])) {
             if (row.count < 2) continue;
             NSString *tag = row[0];
-            if ([tag isEqualToString:@"T"] || [tag isEqualToString:@"N"] || [tag isEqualToString:@"C"]) [out addObject:row];
+            if ([tag isEqualToString:@"T"] || [tag isEqualToString:@"N"] ||
+                [tag isEqualToString:@"C"] || [tag isEqualToString:@"P"]) [out addObject:row];
         }
         if (s == 1) r.tables = out;
         else if (s == 2) r.nodes = out;
-        else if (s == 3) r.checks = out;
+        else if (s == 3) r.pci = out;
+        else if (s == 4) r.checks = out;
     }
     return r;
 }
@@ -1025,6 +1027,14 @@ typedef NS_ENUM(NSInteger, PageID) {
 - (void)refresh;
 @end
 
+/* 面板数据：SYS PANEL 一次拿全，和 MON 分开（PANEL 有 osascript，较慢） */
+@interface PanelState : NSObject
+@property (nonatomic, assign) int vol, bri, wifi, bt, vpn, battery, charging;
+@property (nonatomic, copy) NSString *wifiName;
++ (instancetype)shared;
+- (void)refresh;
+@end
+
 /* 页面渲染与状态栏 */
 @interface ConsoleController (Pages)
 - (void)renderKext:(CGFloat)w;
@@ -1039,6 +1049,7 @@ typedef NS_ENUM(NSInteger, PageID) {
 - (void)updateStatusBar;
 @end
 
+@class PanelState, NetStrip;
 @interface StatusPanelView : FlippedView
 @end
 
@@ -1532,7 +1543,41 @@ typedef NS_ENUM(NSInteger, PageID) {
                   [NSFont systemFontOfSize:8 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
         cy += 38;
     }
-    [self finishContent:y + MAX(nodeH, chkH)];
+    y += MAX(nodeH, chkH) + gap;
+
+    /* PCI 设备表：名称 / IOName / vendor:device / IOService 路径
+     * 照 Hackintool 的信息组织方式，排驱动时对着 vendor:device 查 kext。 */
+    if (a.pci.count) {
+        CGFloat pciH = 44 + (CGFloat)a.pci.count * 20;
+        CardView *pc = [self card:NSMakeRect(0, y, w - 8, pciH)];
+        DrawTextV([NSString stringWithFormat:@"PCI 设备  (%ld) · vendor:device 可对着 kext 的 IOPCIMatch 查",
+                   (long)a.pci.count],
+                  NSMakeRect(16, 10, w - 40, 20),
+                  [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+        DrawTextV(@"名称", NSMakeRect(16, 32, 130, 14),
+                  [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
+        DrawTextV(@"IOName", NSMakeRect(150, 32, 90, 14),
+                  [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
+        DrawTextV(@"vendor:device", NSMakeRect(244, 32, 90, 14),
+                  [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
+        DrawTextV(@"IOService 路径", NSMakeRect(340, 32, w - 360, 14),
+                  [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
+        CGFloat py = 48;
+        for (NSArray *d in a.pci) {
+            if (d.count < 5) continue;
+            DrawTextV(d[1], NSMakeRect(16, py, 130, 16),
+                      [NSFont systemFontOfSize:9 weight:NSFontWeightMedium], C_ACCENT(), NSTextAlignmentLeft);
+            DrawTextV(d[2], NSMakeRect(150, py, 90, 16),
+                      [NSFont systemFontOfSize:9 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
+            DrawTextV(d[3], NSMakeRect(244, py, 90, 16),
+                      [NSFont systemFontOfSize:9 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
+            DrawTextV(d[4], NSMakeRect(340, py, w - 360, 16),
+                      [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
+            py += 20;
+        }
+        y += pciH + gap;
+    }
+    [self finishContent:y];
 }
 
 /* ---------- EFI 分区 ---------- */
@@ -1769,111 +1814,432 @@ typedef NS_ENUM(NSInteger, PageID) {
     if ([key isEqualToString:@"clean"]) { [self showPage:PageClean]; return; }
 }
 
-/* ---------- 双行状态栏 ---------- */
-- (NSAttributedString *)barAtomIcon:(NSString *)sym tint:(NSColor *)tint {
-    NSImage *img = SymbolImage(sym, 11);
-    if (!img) return [[NSAttributedString alloc] initWithString:@""];
-    img = [img copy];
-    img.template = NO;
-    [img lockFocus];
-    [tint set];
-    NSRectFillUsingOperation(NSMakeRect(0, 0, img.size.width, img.size.height), NSCompositingOperationSourceIn);
-    [img unlockFocus];
-    NSTextAttachment *at = [NSTextAttachment new];
-    at.image = img;
-    at.bounds = NSMakeRect(0, -2, 13, 13);
-    return [NSAttributedString attributedStringWithAttachment:at];
-}
+/* ---------- 状态栏：照 Status Trio 的 template-mask 方案 ---------- */
+/* 关键点（来自 status-trio/MenuBarInstanceRenderer.swift）：
+ *   状态栏文字画进 NSImage，isTemplate = YES，系统按菜单栏背景自动着色——
+ *   深色菜单栏是白字，浅色菜单栏是黑字，永远不会出现"白字看不见"。
+ *   两行：上行 9pt 标签，下行 13pt 数值，列间距 3pt，紧凑不 spacer。 */
+static NSImage *BarTemplateImage(NSArray<NSDictionary *> *cells)
+{
+    /* 先量每列宽度 */
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
+    CGFloat totalW = 0;
+    for (NSDictionary *c in cells) {
+        NSString *label = c[@"l"], *value = c[@"v"] ?: @"—";
+        NSDictionary *la = @{ NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightMedium] };
+        NSDictionary *va = @{ NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold] };
+        CGFloat w = MAX([label sizeWithAttributes:la].width, [value sizeWithAttributes:va].width) + 6;
+        [widths addObject:@(w)];
+        totalW += w;
+    }
+    CGFloat gap = 3;
+    totalW += gap * (cells.count - 1);
 
-- (NSAttributedString *)barAtomText:(NSString *)text tint:(NSColor *)tint {
-    return [[NSAttributedString alloc] initWithString:text attributes:@{
-        NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName:tint
-    }];
+    NSSize size = NSMakeSize(ceil(totalW), 32);
+    NSImage *img = [[NSImage alloc] initWithSize:size];
+    [img lockFocusFlipped:YES];
+    /* 用黑色画：template image 会把它当成 alpha mask，颜色被系统替换 */
+    NSColor *ink = [NSColor blackColor];
+    CGFloat x = 0;
+    for (NSInteger i = 0; i < (NSInteger)cells.count; i++) {
+        NSDictionary *c = cells[i];
+        CGFloat w = [widths[i] doubleValue];
+        NSString *label = c[@"l"];
+        NSString *value = c[@"v"] ?: @"—";
+        NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
+        p.alignment = NSTextAlignmentCenter;
+        [label drawInRect:NSMakeRect(x, 0, w, 12)
+           withAttributes:@{ NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightMedium],
+                             NSForegroundColorAttributeName:ink, NSParagraphStyleAttributeName:p }];
+        [value drawInRect:NSMakeRect(x, 13, w, 18)
+           withAttributes:@{ NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold],
+                             NSForegroundColorAttributeName:ink, NSParagraphStyleAttributeName:p }];
+        x += w + gap;
+    }
+    [img unlockFocus];
+    img.template = YES;
+    return img;
 }
 
 - (void)buildStatusBar {
     self.barItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *fp = SymbolImage(@"touchid", 14);
-    if (fp) { fp.template = YES; self.barItem.button.image = fp; }
     self.barItem.button.target = self;
     self.barItem.button.action = @selector(showBarPanel:);
-    if (@available(macOS 11.0, *)) self.barItem.button.imageScaling = NSImageScaleProportionallyDown;
+    self.barItem.button.toolTip = @"点开查看控制面板";
     [self updateStatusBar];
 }
 
 - (void)updateStatusBar {
     if (!self.barItem) return;
     MetricSnapshot *s = [MonitorHub shared].snap;
-    NSMutableAttributedString *m = [NSMutableAttributedString new];
-    NSArray *line1 = @[
-        @{ @"i":@"cpu", @"v":s.cpuText, @"c":C_ACCENT() },
-        @{ @"i":@"rectangle.on.rectangle.angled", @"v":s.gpuText, @"c":C_BLUE() },
-        @{ @"i":@"memorychip", @"v":s.ramText, @"c":C_GREEN() },
-        @{ @"i":@"internaldrive", @"v":s.ssdText, @"c":C_ORANGE() },
+    /* 标签与参考图一致：CPU / dGPU / RAM / SSD / 温度功耗 / 网速。
+     * 全部走 template image，不再用彩色 attributedTitle。 */
+    NSArray *cells = @[
+        @{ @"l":@"CPU",   @"v":s.cpuText },
+        @{ @"l":@"dGPU",  @"v":s.gpuText },
+        @{ @"l":@"RAM",   @"v":s.ramText },
+        @{ @"l":@"SSD",   @"v":s.ssdText },
+        @{ @"l":@"TEMP",  @"v":[NSString stringWithFormat:@"%@ %@", s.tempText, s.powerText] },
+        @{ @"l":@"NET",   @"v":[NSString stringWithFormat:@"%@ %@", s.downShort, s.upShort] },
     ];
-    for (NSDictionary *d in line1) {
-        [m appendAttributedString:[self barAtomIcon:d[@"i"] tint:d[@"c"]]];
-        [m appendAttributedString:[self barAtomText:[NSString stringWithFormat:@" %@  ", d[@"v"]] tint:C_TEXT()]];
-    }
-    [m appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-    NSArray *line2 = @[
-        @{ @"i":@"thermometer", @"v":s.tempText, @"c":C_ORANGE() },
-        @{ @"i":@"bolt.fill", @"v":s.powerText, @"c":C_ACCENT() },
-        @{ @"i":@"arrow.down", @"v":s.downShort, @"c":C_GREEN() },
-        @{ @"i":@"arrow.up", @"v":s.upShort, @"c":C_BLUE() },
-    ];
-    for (NSDictionary *d in line2) {
-        [m appendAttributedString:[self barAtomIcon:d[@"i"] tint:d[@"c"]]];
-        [m appendAttributedString:[self barAtomText:[NSString stringWithFormat:@" %@  ", d[@"v"]] tint:C_SUB()]];
-    }
-    if (s.battery > 0) {
-        [m appendAttributedString:[self barAtomIcon:(s.charging ? @"battery.100.bolt" : @"battery.100") tint:C_GREEN()]];
-        [m appendAttributedString:[self barAtomText:[NSString stringWithFormat:@" %d%%", s.battery] tint:C_SUB()]];
-    }
-    self.barItem.button.attributedTitle = m;
-    self.barItem.button.toolTip = @"点开查看详细指标";
+    self.barItem.button.image = BarTemplateImage(cells);
+    self.barItem.button.attributedTitle = nil;
 }
 
 - (void)showBarPanel:(id)sender {
     if (!self.barPopover) {
         NSViewController *vc = [NSViewController new];
-        StatusPanelView *v = [[StatusPanelView alloc] initWithFrame:NSMakeRect(0, 0, 300, 220)];
-        [vc setView:v];
+        StatusPanelView *v = [[StatusPanelView alloc] initWithFrame:NSMakeRect(0, 0, 320, 510)];
+        vc.view = v;
         self.barPopover = [NSPopover new];
         self.barPopover.contentViewController = vc;
         self.barPopover.behavior = NSPopoverBehaviorTransient;
     }
+    [[PanelState shared] refresh];
     [self.barPopover showRelativeToRect:self.barItem.button.bounds ofView:self.barItem.button preferredEdge:NSRectEdgeMinY];
 }
 
 @end
 
-/* 状态栏弹出面板 */
-@implementation StatusPanelView
+/* ================================================================== */
+/* 状态栏弹出面板：Status Trio 式控制中心                              */
+/* ================================================================== */
+
+@implementation PanelState
++ (instancetype)shared {
+    static PanelState *p; static dispatch_once_t once;
+    dispatch_once(&once, ^{ p = [PanelState new]; p.wifiName = @"-"; });
+    return p;
+}
+- (void)refresh {
+    static BOOL busy = NO;
+    if (busy) return;
+    busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *r = SysCall(@"PANEL", 3.0, nil);
+        if (r) {
+            for (NSArray *rec in SplitRecords(r)) {
+                if (rec.count < 2) continue;
+                NSString *k = rec[0];
+                if      ([k isEqualToString:@"vol"])      self.vol = [rec[1] intValue];
+                else if ([k isEqualToString:@"bri"])      self.bri = [rec[1] intValue];
+                else if ([k isEqualToString:@"wifi"])     self.wifi = [rec[1] intValue];
+                else if ([k isEqualToString:@"wifi_name"])self.wifiName = rec[1];
+                else if ([k isEqualToString:@"bt"])       self.bt = [rec[1] intValue];
+                else if ([k isEqualToString:@"vpn"])      self.vpn = [rec[1] intValue];
+                else if ([k isEqualToString:@"battery"])  self.battery = [rec[1] intValue];
+                else if ([k isEqualToString:@"charging"]) self.charging = [rec[1] intValue];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            busy = NO;
+            [[NSNotificationCenter defaultCenter] postNotificationName:kMetricsNote object:self];
+        });
+    });
+}
+@end
+
+/* 环形仪表：外圈灰底 + 内圈彩色进度 + 中间大数值 + 单位 + 底部标签 */
+@interface RingGauge : NSView
+@property (nonatomic, copy) NSString *value, *unit, *label, *sub;
+@property (nonatomic, assign) double progress;
+@property (nonatomic, strong) NSColor *tint;
+@end
+@implementation RingGauge
+- (BOOL)isFlipped { return YES; }
+- (void)setValue:(NSString *)v { _value = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setUnit:(NSString *)v { _unit = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setLabel:(NSString *)v { _label = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setSub:(NSString *)v { _sub = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setProgress:(double)v { _progress = v; [self setNeedsDisplay:YES]; }
 - (void)drawRect:(NSRect)dirty {
-    [C_CARD() setFill];
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:14 yRadius:14];
-    [p fill];
-    MetricSnapshot *s = [MonitorHub shared].snap;
-    NSArray *rows = @[
-        @{ @"k":@"CPU", @"v":s.cpuText },
-        @{ @"k":@"GPU", @"v":s.gpuText },
-        @{ @"k":@"内存", @"v":s.memDetail },
-        @{ @"k":@"磁盘", @"v":s.diskDetail },
-        @{ @"k":@"温度", @"v":s.tempText },
-        @{ @"k":@"功耗", @"v":s.powerText },
-        @{ @"k":@"下行", @"v":s.downText },
-        @{ @"k":@"上行", @"v":s.upText },
-    ];
-    CGFloat y = 12;
-    for (NSDictionary *r in rows) {
-        DrawTextV(r[@"k"], NSMakeRect(16, y, 70, 18),
-                  [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentLeft);
-        DrawTextV(r[@"v"], NSMakeRect(90, y, 194, 18),
-                  [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentRight);
-        y += 24;
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    /* 卡片底 */
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:14 yRadius:14];
+    [C_CARD() setFill]; [bg fill];
+    [C_BORDER() setStroke]; bg.lineWidth = 1; [bg stroke];
+
+    /* 圆环：圆心在卡片水平中央，纵向偏上 */
+    CGFloat d = 62;
+    NSRect ring = NSMakeRect((w - d) / 2, 8, d, d);
+    NSBezierPath *track = [NSBezierPath bezierPathWithOvalInRect:ring];
+    [[C_TEXT() colorWithAlphaComponent:0.10] setStroke];
+    track.lineWidth = 6; [track stroke];
+
+    double pr = MAX(0, MIN(1, self.progress));
+    if (pr > 0.001) {
+        NSBezierPath *arc = [NSBezierPath bezierPath];
+        /* 从 12 点顺时针 */
+        CGFloat cx = ring.origin.x + d / 2, cy = ring.origin.y + d / 2, r = d / 2 - 3;
+        [arc appendBezierPathWithArcWithCenter:NSMakePoint(cx, cy) radius:r startAngle:90 endAngle:90 - 360 * pr clockwise:YES];
+        [self.tint setStroke]; arc.lineWidth = 6; arc.lineCapStyle = NSLineCapStyleRound; [arc stroke];
     }
+
+    /* 中间数值 */
+    NSString *val = self.value ?: @"—";
+    NSString *text = self.unit.length ? [NSString stringWithFormat:@"%@\n%@", val, self.unit] : val;
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.alignment = NSTextAlignmentCenter; ps.paragraphSpacing = 0;
+    NSMutableAttributedString *a = [[NSMutableAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName:C_TEXT(), NSParagraphStyleAttributeName:ps }];
+    if (self.unit.length) {
+        NSRange ur = [text rangeOfString:self.unit];
+        if (ur.location != NSNotFound)
+            [a addAttributes:@{ NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightMedium],
+                                NSForegroundColorAttributeName:C_SUB() } range:ur];
+    }
+    [a drawInRect:NSMakeRect(0, ring.origin.y + 15, w, 34)];
+
+    DrawTextV(self.label ?: @"", NSMakeRect(0, 74, w, 16),
+              [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold], C_SUB(), NSTextAlignmentCenter);
+    if (self.sub.length)
+        DrawTextV(self.sub, NSMakeRect(0, 89, w, 14),
+                  [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentCenter);
+}
+@end
+
+/* 面板里的网络条：↓ / ↑ / ⚡ 三段 */
+@interface NetStrip : CardView
+@property (nonatomic, copy) NSString *down, *up, *total;
+@end
+@implementation NetStrip
+- (void)setDown:(NSString *)v { _down = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setUp:(NSString *)v { _up = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)setTotal:(NSString *)v { _total = [v copy]; [self setNeedsDisplay:YES]; }
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    DrawTextV(@"↓", NSMakeRect(12, 11, 16, 18), [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentLeft);
+    DrawTextV(self.down ?: @"—", NSMakeRect(32, 11, 70, 18), [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    [C_SEP() setFill]; NSRectFill(NSMakeRect(112, 12, 1, 16));
+    DrawTextV(@"↑", NSMakeRect(124, 11, 16, 18), [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentLeft);
+    DrawTextV(self.up ?: @"—", NSMakeRect(144, 11, 70, 18), [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    [C_SEP() setFill]; NSRectFill(NSMakeRect(224, 12, 1, 16));
+    DrawTextV(@"⚡", NSMakeRect(236, 11, 16, 18), [NSFont systemFontOfSize:11 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
+    DrawTextV(self.total ?: @"—", NSMakeRect(254, 11, 56, 18), [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+}
+@end
+
+/* 控制中心行：图标 + 标题/副标题 + 右侧控件 + 齿轮 */
+@interface ControlRow : NSView
+@property (nonatomic, copy) NSString *symbol, *title, *sub, *detail;
+@property (nonatomic, strong) NSColor *tint;
+@property (nonatomic, assign) BOOL on, showToggle, showGear;
+@property (nonatomic, copy) void (^onToggle)(BOOL on);
+@property (nonatomic, copy) void (^onSlider)(int v);
+@property (nonatomic, assign) int slider;
+@end
+@implementation ControlRow {
+    NSImageView *_icon, *_gear;
+    NSTrackingArea *_track;
+    BOOL _hover;
+}
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) {
+        _icon = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 13, 22, 22)];
+        _icon.imageScaling = NSImageScaleProportionallyDown;
+        [self addSubview:_icon];
+        _gear = [[NSImageView alloc] initWithFrame:NSMakeRect(f.size.width - 30, 17, 16, 16)];
+        _gear.image = SymbolImage(@"gearshape", 12);
+        _gear.contentTintColor = C_TERT();
+        [self addSubview:_gear];
+        _tint = C_ACCENT();
+    }
+    return self;
+}
+- (void)setSymbol:(NSString *)s { _symbol = [s copy]; _icon.image = SymbolImage(s, 17); _icon.contentTintColor = self.tint; }
+- (void)setTint:(NSColor *)t { _tint = t; _icon.contentTintColor = t; }
+- (void)setShowGear:(BOOL)g { _showGear = g; _gear.hidden = !g; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_track) [self removeTrackingArea:_track];
+    _track = [[NSTrackingArea alloc] initWithRect:self.bounds
+        options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect)
+        owner:self userInfo:nil];
+    [self addTrackingArea:_track];
+}
+- (void)mouseEntered:(NSEvent *)e { _hover = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)e  { _hover = NO;  [self setNeedsDisplay:YES]; }
+- (void)mouseDown:(NSEvent *)e {
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    /* 开关区域：右侧靠齿轮左边 44pt */
+    CGFloat toggleX = self.bounds.size.width - (_showGear ? 52 : 38);
+    if (self.showToggle && p.x >= toggleX - 6 && p.x <= toggleX + 38 && p.y >= 12 && p.y <= 38) {
+        self.on = !self.on;
+        if (self.onToggle) self.onToggle(self.on);
+        return;
+    }
+    /* 滑块区域 */
+    if (self.onSlider && p.x >= 100 && p.x <= self.bounds.size.width - 40) {
+        int v = (int)((p.x - 100) / (self.bounds.size.width - 140) * 100);
+        self.slider = MAX(0, MIN(100, v));
+        if (self.onSlider) self.onSlider(self.slider);
+    }
+}
+- (void)drawRect:(NSRect)dirty {
+    if (_hover) {
+        [[C_TEXT() colorWithAlphaComponent:0.04] setFill];
+        NSRectFill(self.bounds);
+    }
+    [C_SEP() setFill];
+    NSRectFill(NSMakeRect(44, self.bounds.size.height - 1, self.bounds.size.width - 44, 1));
+
+    DrawTextV(self.title ?: @"", NSMakeRect(44, 8, 180, 18),
+              [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
+    DrawTextV(self.sub ?: @"", NSMakeRect(44, 25, 200, 14),
+              [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
+
+    CGFloat right = self.bounds.size.width - (_showGear ? 40 : 26);
+    if (self.showToggle) {
+        CGFloat tw = 34, th = 20;
+        NSRect tr = NSMakeRect(right - tw - 4, 15, tw, th);
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:tr xRadius:10 yRadius:10];
+        [(self.on ? SRGB(0.25, 0.56, 1.0) : [C_TEXT() colorWithAlphaComponent:0.16]) setFill];
+        [p fill];
+        CGFloat d = 16;
+        NSRect knob = NSMakeRect(self.on ? tr.origin.x + tw - d - 2 : tr.origin.x + 2, tr.origin.y + 2, d, d);
+        [[NSColor whiteColor] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:knob] fill];
+    } else if (self.onSlider) {
+        CGFloat sx = 100, sw = self.bounds.size.width - 140;
+        NSRect sr = NSMakeRect(sx, 21, sw, 6);
+        NSBezierPath *tp = [NSBezierPath bezierPathWithRoundedRect:sr xRadius:3 yRadius:3];
+        [[C_TEXT() colorWithAlphaComponent:0.12] setFill]; [tp fill];
+        CGFloat fw = sw * MAX(0, MIN(1, (double)self.slider / 100.0));
+        if (fw > 0) {
+            NSBezierPath *fp = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(sx, 21, fw, 6) xRadius:3 yRadius:3];
+            [C_ACCENT() setFill]; [fp fill];
+        }
+        [[NSColor whiteColor] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(sx + fw - 6, 19, 10, 10)] fill];
+        if (self.detail.length)
+            DrawTextV(self.detail, NSMakeRect(right - 42, 10, 40, 16),
+                      [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentRight);
+    } else if (self.detail.length) {
+        DrawTextV(self.detail, NSMakeRect(right - 90, 15, 88, 16),
+                  [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentRight);
+    }
+}
+@end
+
+/* 面板主体 */
+@implementation StatusPanelView {
+    NSMutableArray<RingGauge *> *_gauges;
+    NetStrip *_netStrip;
+    ControlRow *_volRow, *_briRow, *_wifiRow, *_btRow;
+}
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) {
+        [self buildUI];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(metricsChanged:)
+                                                     name:kMetricsNote object:nil];
+        [[PanelState shared] refresh];
+    }
+    return self;
+}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+
+- (void)buildUI {
+    CGFloat w = self.bounds.size.width;
+    /* 顶部四个环形仪表 */
+    _gauges = [NSMutableArray array];
+    CGFloat gap = 8, gx = 12, gw = (w - 24 - 3 * gap) / 4;
+    NSColor *colors[] = { C_GREEN(), C_GREEN(), C_ACCENT(), C_BLUE() };
+    for (int i = 0; i < 4; i++) {
+        RingGauge *g = [[RingGauge alloc] initWithFrame:NSMakeRect(gx + i * (gw + gap), 12, gw, 108)];
+        g.tint = colors[i];
+        [self addSubview:g];
+        [_gauges addObject:g];
+    }
+
+    /* 网络条 */
+    _netStrip = [[NetStrip alloc] initWithFrame:NSMakeRect(12, 130, w - 24, 40)];
+    [self addSubview:_netStrip];
+
+    /* 分组行 */
+    CGFloat y = 184;
+    NSArray *rows = @[
+        @{ @"k":@"battery", @"i":@"battery.100.bolt", @"t":@"电池", @"s":@"", @"c":C_GREEN() },
+        @{ @"k":@"wifi",    @"i":@"wifi",             @"t":@"Wi-Fi", @"s":@"", @"c":C_BLUE() },
+        @{ @"k":@"vpn",     @"i":@"lock.shield",      @"t":@"VPN", @"s":@"未连接", @"c":C_ACCENT() },
+        @{ @"k":@"bt",      @"i":@"bluetooth",        @"t":@"蓝牙", @"s":@"没有已连接设备", @"c":C_BLUE() },
+        @{ @"k":@"vol",     @"i":@"speaker.wave.2",   @"t":@"内建输出", @"s":@"", @"c":C_ACCENT() },
+        @{ @"k":@"bri",     @"i":@"sun.max",          @"t":@"内建视网膜显示器", @"s":@"", @"c":C_ORANGE() },
+    ];
+    for (NSDictionary *d in rows) {
+        ControlRow *r = [[ControlRow alloc] initWithFrame:NSMakeRect(12, y, w - 24, 52)];
+        r.symbol = d[@"i"]; r.tint = d[@"c"];
+        r.title = d[@"t"]; r.sub = d[@"s"];
+        r.showGear = YES;
+        NSString *key = d[@"k"];
+        if ([key isEqualToString:@"wifi"] || [key isEqualToString:@"bt"] || [key isEqualToString:@"vpn"]) {
+            r.showToggle = YES;
+            __weak ControlRow *wr = r;
+            r.onToggle = ^(BOOL on) {
+                if ([key isEqualToString:@"vpn"]) { wr.on = !on; return; } /* VPN 由系统控制 */
+                NSString *cmd = [NSString stringWithFormat:@"SYS %@ %@", [key isEqualToString:@"wifi"] ? @"WIFI" : @"BT", on ? @"1" : @"0"];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    SysCall([cmd substringFromIndex:4], 8.0, nil);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [[PanelState shared] refresh];
+                    });
+                });
+            };
+            if      ([key isEqualToString:@"wifi"]) _wifiRow = r;
+            else if ([key isEqualToString:@"bt"])   _btRow = r;
+        } else if ([key isEqualToString:@"vol"] || [key isEqualToString:@"bri"]) {
+            (void)r;
+            __weak ControlRow *wr = r;
+            r.onSlider = ^(int v) {
+                wr.slider = v; wr.detail = [NSString stringWithFormat:@"%d%%", v];
+                NSString *cmd = [key isEqualToString:@"vol"] ? [NSString stringWithFormat:@"SETVOL %d", v]
+                                                             : [NSString stringWithFormat:@"SETBRI %d", v];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    SysCall(cmd, 8.0, nil);
+                });
+            };
+            if      ([key isEqualToString:@"vol"]) _volRow = r;
+            else if ([key isEqualToString:@"bri"]) _briRow = r;
+        }
+        [self addSubview:r];
+        y += 54;
+    }
+
+    /* 底部设置栏 */
+    CardView *foot = [[CardView alloc] initWithFrame:NSMakeRect(12, y + 4, w - 24, 40)];
+    [self addSubview:foot];
+    DrawTextV(@"⚙", NSMakeRect(24, 11, 18, 18), [NSFont systemFontOfSize:12 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
+    DrawTextV(@"设置...", NSMakeRect(46, 11, 80, 18), [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
+    DrawTextV(@"v2.1", NSMakeRect(w - 90, 11, 50, 18), [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentRight);
+    DrawTextV(@"⋯", NSMakeRect(w - 38, 11, 20, 18), [NSFont systemFontOfSize:14 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentCenter);
+}
+
+- (void)metricsChanged:(NSNotification *)n {
+    MetricSnapshot *s = [MonitorHub shared].snap;
+    PanelState *p = [PanelState shared];
+    NSArray *vals = @[
+        @{ @"v":s.cpuText, @"u":@"", @"l":@"CPU", @"s":@"", @"p":@(s.cpu/100.0) },
+        @{ @"v":s.gpuText, @"u":@"", @"l":@"GPU", @"s":@"", @"p":@(MAX(0,s.gpu)/100.0) },
+        @{ @"v":[NSString stringWithFormat:@"%.0f", s.memUsed/1073741824.0], @"u":@"GB", @"l":@"RAM", @"s":[NSString stringWithFormat:@"%.0f%%",s.memPct], @"p":@(s.memPct/100.0) },
+        @{ @"v":[NSString stringWithFormat:@"%.0f", s.diskUsed/1073741824.0], @"u":@"GB", @"l":@"SSD", @"s":[NSString stringWithFormat:@"%.0f%%",s.diskPct], @"p":@(s.diskPct/100.0) },
+    ];
+    for (int i = 0; i < 4 && i < (int)_gauges.count; i++) {
+        RingGauge *g = _gauges[i];
+        g.value = vals[i][@"v"]; g.unit = vals[i][@"u"];
+        g.label = vals[i][@"l"]; g.sub = vals[i][@"s"];
+        g.progress = [vals[i][@"p"] doubleValue];
+    }
+    _volRow.slider = p.vol; _volRow.detail = [NSString stringWithFormat:@"%d%%", p.vol];
+    _briRow.slider = p.bri; _briRow.detail = [NSString stringWithFormat:@"%d%%", p.bri];
+    _wifiRow.on = p.wifi;
+    _wifiRow.title = p.wifi && ![p.wifiName isEqualToString:@"-"] ? p.wifiName : @"Wi-Fi";
+    _wifiRow.sub = p.wifi ? (p.wifiName.length && ![p.wifiName isEqualToString:@"-"] ? @"已连接" : @"已开启") : @"已关闭";
+    _btRow.on = p.bt;
+    _btRow.sub = p.bt ? @"没有已连接设备" : @"已关闭";
+    _netStrip.down = s.downShort; _netStrip.up = s.upShort;
+    _netStrip.total = s.powerText;
+    [self setNeedsDisplay:YES];
 }
 @end
 
@@ -1886,10 +2252,32 @@ typedef NS_ENUM(NSInteger, PageID) {
 @implementation ConsoleAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     self.controller = [ConsoleController new];
-    [self.controller windowDidLoad];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    [NSApp activateIgnoringOtherApps:YES];
+    /* --panel: 只弹控制面板，用于截图 / 调试，不显示主窗口 */
+    BOOL panelOnly = NO;
+    for (NSString *a in [[NSProcessInfo processInfo] arguments])
+        if ([a isEqualToString:@"--panel"]) panelOnly = YES;
+    if (!panelOnly) {
+        [self.controller windowDidLoad];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp activateIgnoringOtherApps:YES];
+    } else {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
     [[MonitorHub shared] start];
+    if (panelOnly) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            /* 调试窗口：直接把面板视图放进一个无标题栏窗口，便于截图验证 */
+            NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(400, 200, 320, 510)
+                styleMask:(NSWindowStyleMaskBorderless) backing:NSBackingStoreBuffered defer:NO];
+            w.level = NSFloatingWindowLevel;
+            w.opaque = NO;
+            StatusPanelView *v = [[StatusPanelView alloc] initWithFrame:NSMakeRect(0, 0, 320, 510)];
+            w.contentView = v;
+            [w makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            objc_setAssociatedObject(self, "paneldebug", w, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        });
+    }
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender { return NSTerminateNow; }

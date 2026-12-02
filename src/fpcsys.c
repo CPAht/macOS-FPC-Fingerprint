@@ -28,6 +28,9 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/graphics/IOGraphicsLib.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <sys/socket.h>
 #include <spawn.h>
 #include <pwd.h>
@@ -888,6 +891,87 @@ static int sys_status(int fd, uid_t owner)
 }
 
 /* ------------------------------------------------------------------ */
+/* 控制面板写操作（音量 / 亮度 / Wi-Fi / 蓝牙）                         */
+/* ------------------------------------------------------------------ */
+
+/* 写亮度：IOKit 的 IODisplayParameters.brightness，0-100 → 0-max。
+ * 这是公开属性，不需要 CoreDisplay 私有 API，也不需要 helper。 */
+static int set_brightness(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    io_iterator_t it = 0;
+    int ok = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching("AppleBacklightDisplay"), &it) != KERN_SUCCESS) return -1;
+    io_object_t o;
+    while ((o = IOIteratorNext(it))) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(o, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            CFDictionaryRef par = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("IODisplayParameters"));
+            CFDictionaryRef b = par ? (CFDictionaryRef)CFDictionaryGetValue(par, CFSTR("brightness")) : NULL;
+            if (b && CFGetTypeID(b) == CFDictionaryGetTypeID()) {
+                int mx = 0;
+                CFNumberRef mn = (CFNumberRef)CFDictionaryGetValue(b, CFSTR("max"));
+                if (mn && CFGetTypeID(mn) == CFNumberGetTypeID()) CFNumberGetValue(mn, kCFNumberIntType, &mx);
+                if (mx > 0) {
+                    int val = (int)((double)pct * mx / 100.0 + 0.5);
+                    CFNumberRef v = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &val);
+                    CFMutableDictionaryRef set = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                    CFDictionarySetValue(set, CFSTR("brightness"), v);
+                    if (IORegistryEntrySetCFProperties(o, set) == KERN_SUCCESS) ok = 1;
+                    CFRelease(set); CFRelease(v);
+                }
+            }
+            CFRelease(props);
+        }
+        IOObjectRelease(o);
+        if (ok) break;
+    }
+    IOObjectRelease(it);
+    return ok ? 0 : -1;
+}
+
+static int sys_panel_set(int fd, const char *cmd, const char *arg)
+{
+    int v = atoi(arg);
+    char script[256];
+
+    if (strcmp(cmd, "SETVOL") == 0) {
+        if (v < 0) v = 0; if (v > 100) v = 100;
+        snprintf(script, sizeof script, "set volume output volume %d", v);
+        char *a[] = { "/usr/bin/osascript", "-e", script, NULL };
+        int st = 0;
+        if (fpc_runv(a, NULL, 0, &st, 6000) == 0 && st == 0) { reply(fd, "OK"); return 1; }
+        reply(fd, "FAIL set-volume"); return 1;
+    }
+    if (strcmp(cmd, "SETBRI") == 0) {
+        if (set_brightness(v) == 0) { reply(fd, "OK"); return 1; }
+        reply(fd, "FAIL set-brightness"); return 1;
+    }
+    if (strcmp(cmd, "WIFI") == 0) {
+        char *a[] = { "/usr/sbin/networksetup", "-setairportpower", "en0", v ? "on" : "off", NULL };
+        int st = 0;
+        if (fpc_runv(a, NULL, 0, &st, 8000) == 0 && st == 0) { reply(fd, "OK"); return 1; }
+        reply(fd, "FAIL set-wifi"); return 1;
+    }
+    if (strcmp(cmd, "BT") == 0) {
+        /* 蓝布开关需要 BlueTool，走 defaults + 通知；部分机型要重启蓝牙进程 */
+        char *a[] = { "/usr/bin/defaults", "write", "/Library/Preferences/com.apple.Bluetooth",
+                      "ControllerPowerState", "-int", v ? "1" : "0", NULL };
+        int st = 0;
+        if (fpc_runv(a, NULL, 0, &st, 6000) == 0 && st == 0) {
+            char *k[] = { "/usr/bin/killall", "-HUP", "bluetoothd", NULL };
+            fpc_runv(k, NULL, 0, &st, 5000);
+            reply(fd, "OK"); return 1;
+        }
+        reply(fd, "FAIL set-bt"); return 1;
+    }
+    reply(fd, "FAIL unknown"); return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* 分发                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -929,6 +1013,19 @@ int sys_handle(int fd, const char *line, uid_t uid, uid_t owner_uid)
         mon_format(out, sizeof out);
         reply(fd, "OK %s", out);
         return 1;
+    }
+
+    if (strcmp(cmd, "PANEL") == 0) {
+        static char out[1024];
+        mon_panel(out, sizeof out);
+        reply(fd, "OK %s", out);
+        return 1;
+    }
+
+    if (strcmp(cmd, "SETVOL") == 0 || strcmp(cmd, "SETBRI") == 0 ||
+        strcmp(cmd, "WIFI") == 0 || strcmp(cmd, "BT") == 0) {
+        if (nw < 2) { reply(fd, "FAIL bad-request"); return 1; }
+        return sys_panel_set(fd, cmd, w[1]);
     }
 
     if (strcmp(cmd, "MOUNT") == 0)    { if (nw < 2) { reply(fd, "FAIL bad-request"); return 1; } return sys_efi_mount(fd, w[1], 1); }

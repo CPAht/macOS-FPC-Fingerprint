@@ -178,6 +178,60 @@ static void collect_nodes(void)
     }
 }
 
+/* PCI 设备：照 Hackintool/Sources/Hardware/PCIDevice.swift 的思路，
+ * 从 IOPCIDevice 读 vendor-id / device-id / IOService 路径，给黑苹果排驱动用。 */
+typedef struct {
+    char name[64];
+    char path[200];
+    char ioname[32];
+    unsigned vendor, device;
+} PCIEnt;
+static PCIEnt g_pci[128];
+static int g_pci_n;
+
+static void pci_data_u32(CFTypeRef v, unsigned *out)
+{
+    *out = 0;
+    if (!v || CFGetTypeID(v) != CFDataGetTypeID()) return;
+    CFDataRef d = (CFDataRef)v;
+    if (CFDataGetLength(d) < 4) return;
+    const UInt8 *b = CFDataGetBytePtr(d);
+    *out = (unsigned)b[0] | ((unsigned)b[1] << 8);
+}
+
+static void collect_pci(void)
+{
+    g_pci_n = 0;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching("IOPCIDevice"), &it) != KERN_SUCCESS) return;
+    io_object_t o;
+    while ((o = IOIteratorNext(it)) && g_pci_n < 128) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(o, &props, kCFAllocatorDefault, 0) != KERN_SUCCESS || !props) {
+            IOObjectRelease(o); continue;
+        }
+        PCIEnt *e = &g_pci[g_pci_n];
+        memset(e, 0, sizeof *e);
+        IORegistryEntryGetName(o, e->name);
+        char pathbuf[256] = "";
+        if (IORegistryEntryGetPath(o, kIOServicePlane, pathbuf) == KERN_SUCCESS) {
+            size_t L = strlen(pathbuf);
+            if (L > 190) memmove(pathbuf, pathbuf + L - 190, 191);
+            snprintf(e->path, sizeof e->path, "%s", pathbuf);
+        }
+        pci_data_u32(CFDictionaryGetValue(props, CFSTR("vendor-id")), &e->vendor);
+        pci_data_u32(CFDictionaryGetValue(props, CFSTR("device-id")), &e->device);
+        CFTypeRef v = CFDictionaryGetValue(props, CFSTR("IOName"));
+        if (!v) v = CFDictionaryGetValue(props, CFSTR("name"));
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) cfstr(v, e->ioname, sizeof e->ioname);
+        CFRelease(props);
+        IOObjectRelease(o);
+        if (e->vendor || e->device) g_pci_n++;
+    }
+    IOObjectRelease(it);
+}
+
 static int node_exists(const char *name)
 {
     for (int i = 0; i < g_node_n; i++) if (strcmp(g_nodes[i].name, name) == 0) return 1;
@@ -353,6 +407,7 @@ int acpi_report(int fd)
     binit(&b, payload, sizeof payload);
 
     collect_nodes();
+    collect_pci();
 
     int has_cfg = find_config(cfgpath, sizeof cfgpath);
     CFDictionaryRef root = NULL;
@@ -516,6 +571,17 @@ int acpi_report(int fd)
             printed++;
             break;
         }
+    }
+
+    /* ---- PCI 设备（Hackintool 思路）---- */
+    badd(&b, "##");
+    for (int i = 0; i < g_pci_n; i++) {
+        PCIEnt *e = &g_pci[i];
+        char safe[220];
+        clean_field(e->path, safe, sizeof safe);
+        badd(&b, "%sP|%s|%s|%04x:%04x|%s", i ? ";;" : "",
+             e->name, e->ioname[0] ? e->ioname : "-",
+             e->vendor, e->device, safe);
     }
 
     /* ---- 子系统体检 ---- */

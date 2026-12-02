@@ -538,3 +538,53 @@ sudo /Users/ht/WorkBuddy/2026-11-29-22-38-18/macos-fpc-fingerprint/upgrade-daemo
 脚本会备份旧 fpcd → 安装新版 → bootout + bootstrap 重启服务 → 验证 MON/ACPI/ESP/STATUS。
 **不用重启电脑**，执行完回到控制台就能看到完整数据。
 回滚：`sudo cp /usr/local/sbin/fpcd.bak /usr/local/sbin/fpcd && sudo launchctl kickstart -k system/com.fpc.fpcd`
+
+---
+
+## 十五、v2.2：整合开源项目实现 + Status Trio 式控制中心
+
+### 15.1 怎么整合的
+
+用户机器上装了 Status Trio / Stats / Sheer / Hackintool / OpenCore Configurator，
+从 Info.plist 找到 GitHub 仓库，拉下源码分析后**用 Objective-C 重写**（这些项目是 Swift，
+且许可要求保留署名，见 `THIRD_PARTY.md`）：
+
+| 来源 | 借鉴的实现 | 落到哪 |
+|---|---|---|
+| Status Trio（Apache-2.0） | `MenuBarInstanceRenderer.swift` 的 template-mask 方案：状态栏文字画进 NSImage、`isTemplate=YES`，系统按菜单栏背景自动着色 | `BarTemplateImage()` |
+| Stats（MIT） | `Modules/GPU/reader.swift` 的 Renderer/Tiler 利用率、`AGCInfo.poweredOffByAGC` 供电状态 | `fpcmon.c:sample_gpu()` |
+| Hackintool（MIT） | `PCIDevice.swift` 的 vendor-id/device-id + `IORegistryEntryGetPath` | `fpcacpi.c:collect_pci()` |
+
+### 15.2 状态栏（解决"不要颜色、要紧凑"）
+
+根因：上一版用**显式白色** attributedTitle，彩色图标 + 大间距。
+Status Trio 的做法是画成 **template image**，让系统自动按菜单栏背景着色
+（深色菜单栏白字、浅色菜单栏黑字），两行 9pt 标签 / 13pt 数值，列间距 3pt。
+照做后状态栏是 CPU / dGPU / RAM / SSD / TEMP / NET 六列紧挨着，全白无图标。
+
+### 15.3 弹出面板（Status Trio 式控制中心）
+
+点状态栏弹出 320×510 面板：
+- 顶部四个环形仪表：CPU % / GPU % / RAM GB / SSD GB，环色绿/绿/紫/蓝
+- 网络条：↓ / ↑ / ⚡
+- 控制行：电池、Wi-Fi（开关 + SSID）、VPN、蓝牙（开关）、音量（滑块）、亮度（滑块）
+
+新增守护进程命令（全部 root 执行，GUI 零密码）：
+
+```
+SYS PANEL           音量/亮度/Wi-Fi/蓝牙/VPN/电池一次拿全
+SYS SETVOL <0-100>  设音量
+SYS SETBRI <0-100>  设亮度（IOKit IODisplayParameters，不需要私有 API）
+SYS WIFI <0|1>      Wi-Fi 开关
+SYS BT <0|1>        蓝牙开关
+```
+
+亮度用 IOKit 的 `IODisplayParameters.brightness`（实测读到 87%，与参考图一致），
+避开了 Status Trio 需要的私有 CoreDisplay API 和特权 helper。
+
+### 15.4 ACPI 页新增 PCI 设备表
+
+照 Hackintool 的信息组织方式，ACPI 页多一段 `P` 记录：
+名称 / IOName / vendor:device / IOService 路径。
+实测读到 MCHC 1022:1630、P010 1022:1632、GPP4 1022:1634 等，
+对着 kext 的 `IOPCIMatch` 就能查该装什么驱动。

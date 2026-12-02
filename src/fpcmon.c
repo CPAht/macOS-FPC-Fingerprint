@@ -29,12 +29,17 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/graphics/IOGraphicsLib.h>
+#include <sys/wait.h>
 
 extern void logmsg(const char *fmt, ...);
 
 typedef struct {
     double   cpu;
     int      gpu;
+    int      gpu_render;
+    int      gpu_tiler;
+    int      gpu_state;      /* -1 未知, 1 = 供电正常, 0 = AGC 已断电 */
     int      gpu_clk;
     double   gpu_temp;
     double   gpu_power;
@@ -222,9 +227,19 @@ static void sample_gpu(void)
                     int v = 0;
                     if (cfnum(pd, "Device Utilization %", &v) ||
                         cfnum(pd, "GPU Activity(%)", &v)) util = v;
+                    /* Stats/Modules/GPU/reader.swift：Renderer / Tiler 利用率 */
+                    int r = 0, t = 0;
+                    if (cfnum(pd, "Renderer Utilization %", &r)) g_data.gpu_render = r;
+                    if (cfnum(pd, "Tiler Utilization %", &t)) g_data.gpu_tiler = t;
                     if (cfnum(pd, "Core Clock(MHz)", &v)) clk = v;
                     if (cfnum(pd, "Temperature(C)", &v) && v > 0) temp = v;
                     if (cfnum(pd, "Total Power(W)", &v) && v > 0) powerW = v;
+                }
+                /* Stats：AGCInfo.poweredOffByAGC == 0 表示核显供电正常 */
+                CFTypeRef ag = CFDictionaryGetValue(props, CFSTR("AGCInfo"));
+                if (ag && CFGetTypeID(ag) == CFDictionaryGetTypeID()) {
+                    int off = -1;
+                    if (cfnum((CFDictionaryRef)ag, "poweredOffByAGC", &off)) g_data.gpu_state = off ? 0 : 1;
                 }
                 CFRelease(props);
             }
@@ -387,6 +402,7 @@ static void *sensor_thread(void *arg)
 static void mon_init(void)
 {
     memset(&g_data, 0, sizeof g_data);
+    g_data.gpu_state = -1;
     /* 先同步采一轮，GUI 第一次查询就有数 */
     sample_cpu(); sample_cpu();
     sample_mem();
@@ -407,6 +423,132 @@ void mon_start(uid_t owner)
     pthread_once(&g_once, mon_init);
 }
 
+/* ------------------------------------------------------------------ */
+/* 控制面板状态                                                        */
+/* ------------------------------------------------------------------ */
+
+/* 从 IODisplayParameters 读亮度：value / max，换算成 0-100。
+ * 这个问题 Status Trio 用私有 CoreDisplay API，这里直接用 IOKit 公开属性，
+ * 不需要私有符号，也不需要 helper。 */
+static int read_brightness(void)
+{
+    io_iterator_t it = 0;
+    int pct = -1;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+            IOServiceMatching("AppleBacklightDisplay"), &it) != KERN_SUCCESS) return -1;
+    io_object_t o;
+    while ((o = IOIteratorNext(it))) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(o, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            CFDictionaryRef par = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("IODisplayParameters"));
+            if (par && CFGetTypeID(par) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef b = (CFDictionaryRef)CFDictionaryGetValue(par, CFSTR("brightness"));
+                if (b && CFGetTypeID(b) == CFDictionaryGetTypeID()) {
+                    int v = 0, mx = 0;
+                    CFNumberRef vn = (CFNumberRef)CFDictionaryGetValue(b, CFSTR("value"));
+                    CFNumberRef mn = (CFNumberRef)CFDictionaryGetValue(b, CFSTR("max"));
+                    if (vn && CFGetTypeID(vn) == CFNumberGetTypeID()) CFNumberGetValue(vn, kCFNumberIntType, &v);
+                    if (mn && CFGetTypeID(mn) == CFNumberGetTypeID()) CFNumberGetValue(mn, kCFNumberIntType, &mx);
+                    if (mx > 0 && v >= 0) { pct = (int)((double)v * 100.0 / (double)mx + 0.5); break; }
+                }
+            }
+            CFRelease(props);
+        }
+        IOObjectRelease(o);
+    }
+    IOObjectRelease(it);
+    return pct;
+}
+
+/* 跑一个短命令，取第一行。root 进程里 PATH 很短，全部用绝对路径。 */
+static int run_first_line(char *const argv[], char *out, size_t outsz, int timeout_ms)
+{
+    int fd[2];
+    if (pipe(fd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fd[1], STDOUT_FILENO);
+        dup2(fd[1], STDERR_FILENO);
+        close(fd[0]); close(fd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(fd[1]);
+    if (pid < 0) { close(fd[0]); return -1; }
+    size_t n = 0;
+    char tmp[512];
+    while (n + 1 < outsz) {
+        ssize_t r = read(fd[0], tmp, sizeof tmp);
+        if (r <= 0) break;
+        for (ssize_t i = 0; i < r && n + 1 < outsz; i++) {
+            if (tmp[i] == '\n' || tmp[i] == '\r') { out[n] = 0; close(fd[0]); waitpid(pid, NULL, 0); return (int)n; }
+            out[n++] = tmp[i];
+        }
+    }
+    out[n] = 0;
+    close(fd[0]);
+    int st = 0; waitpid(pid, &st, 0);
+    return (int)n;
+}
+
+int mon_panel(char *out, size_t outsz)
+{
+    int vol = -1, bri = -1, wifi_on = 0, bt_on = 0, vpn_on = 0;
+    char wifi_name[128] = "";
+
+    /* 音量：osascript 在 root 下能读到系统音量（AudioObject 在 root session
+     * 里有时拿不到默认设备，osascript 走的是另一条路径，稳定）。 */
+    char *av[] = { "/usr/bin/osascript", "-e", "output volume of (get volume settings)", NULL };
+    char vbuf[64] = "";
+    if (run_first_line(av, vbuf, sizeof vbuf, 4000) > 0) vol = atoi(vbuf);
+
+    bri = read_brightness();
+
+    /* Wi-Fi：networksetup getairportnetwork 返回 SSID 或 not associated */
+    char *aw[] = { "/usr/sbin/networksetup", "-getairportnetwork", "en0", NULL };
+    char wbuf[256] = "";
+    if (run_first_line(aw, wbuf, sizeof wbuf, 4000) > 0) {
+        const char *p = strstr(wbuf, ": ");
+        if (p) {
+            p += 2;
+            if (strncmp(p, "You are not", 11) != 0 && *p) {
+                strncpy(wifi_name, p, sizeof wifi_name - 1);
+                wifi_on = 1;
+            }
+        }
+    }
+    /* 接口没开时上面会失败，再问一次 power 状态 */
+    if (!wifi_on) {
+        char *ap[] = { "/usr/sbin/networksetup", "-getairportpower", "en0", NULL };
+        char pbuf[256] = "";
+        if (run_first_line(ap, pbuf, sizeof pbuf, 4000) > 0 && strstr(pbuf, "On")) wifi_on = 1;
+    }
+
+    /* 蓝牙：ControllerPowerState，1=开 */
+    char *ab[] = { "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "ControllerPowerState", NULL };
+    char bbuf[64] = "";
+    if (run_first_line(ab, bbuf, sizeof bbuf, 4000) > 0) bt_on = atoi(bbuf) ? 1 : 0;
+
+    /* VPN：system_profiler 太慢，用 scutil 看 ppp/vpn 接口 */
+    char *ac[] = { "/usr/sbin/scutil", "--nc", "list", NULL };
+    char cbuf[1024] = "";
+    if (run_first_line(ac, cbuf, sizeof cbuf, 4000) > 0 && strstr(cbuf, "VPN")) vpn_on = 1;
+
+    /* 电池和充电状态直接复用 MON 的缓存 */
+    pthread_mutex_lock(&g_lock);
+    int battery = g_data.battery, charging = g_data.charging;
+    pthread_mutex_unlock(&g_lock);
+
+    /* Wi-Fi 名称里可能有 | 或换行，压一下 */
+    fpc_flatten(wifi_name);
+
+    return snprintf(out, outsz,
+        "vol|%d;;bri|%d;;wifi|%d;;wifi_name|%s;;bt|%d;;vpn|%d"
+        ";;battery|%d;;charging|%d",
+        vol, bri, wifi_on, wifi_name[0] ? wifi_name : "-", bt_on, vpn_on,
+        battery, charging);
+}
+
 int mon_format(char *out, size_t outsz)
 {
     pthread_mutex_lock(&g_lock);
@@ -414,12 +556,12 @@ int mon_format(char *out, size_t outsz)
     pthread_mutex_unlock(&g_lock);
 
     return snprintf(out, outsz,
-        "cpu|%.1f;;gpu|%d;;gpu_clk|%d;;gpu_temp|%.1f;;gpu_power|%.1f"
+        "cpu|%.1f;;gpu|%d;;gpu_render|%d;;gpu_tiler|%d;;gpu_state|%d;;gpu_clk|%d;;gpu_temp|%.1f;;gpu_power|%.1f"
         ";;mem_used|%llu;;mem_total|%llu;;mem_pct|%.1f"
         ";;disk_used|%llu;;disk_total|%llu;;disk_pct|%.1f"
         ";;rx|%.0f;;tx|%.0f;;cpu_temp|%.1f;;power|%.1f;;sensor|%d"
         ";;battery|%d;;charging|%d",
-        d.cpu, d.gpu, d.gpu_clk, d.gpu_temp, d.gpu_power,
+        d.cpu, d.gpu, d.gpu_render, d.gpu_tiler, d.gpu_state, d.gpu_clk, d.gpu_temp, d.gpu_power,
         (unsigned long long)d.mem_used, (unsigned long long)d.mem_total, d.mem_pct,
         (unsigned long long)d.disk_used, (unsigned long long)d.disk_total, d.disk_pct,
         d.rx, d.tx, d.cpu_temp, d.power, d.sensor_ok,
