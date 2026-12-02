@@ -9,6 +9,7 @@
 ![userland](https://img.shields.io/badge/IOKit%20%2B%20TLS--PSK-userland-blue)
 ![macOS](https://img.shields.io/badge/macOS-12%20%E2%80%93%2015%20tested-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
+[![version](https://img.shields.io/github/v/tag/CPAht/macOS-FPC-Fingerprint?label=version&color=success)](https://github.com/CPAht/macOS-FPC-Fingerprint/tags)
 
 > 实测机型：小米笔记本 Pro 15 OLED 2021（Ryzen 5 5600H / macOS 15.8.3 / FPC `10a5:9200`）。
 > 传感器只有 **112×88 @508dpi（5.6×4.4mm）**，市面上没有任何现成方案能驱动它 —— 这套代码是从 USB 抓包开始一行行写出来的。
@@ -22,6 +23,8 @@ git clone https://github.com/CPAht/macOS-FPC-Fingerprint.git
 cd macOS-FPC-Fingerprint
 sudo ./install.sh
 ```
+
+> 不用 git 也行：到 [Tags](https://github.com/CPAht/macOS-FPC-Fingerprint/tags) 下 `v1.0.0` 的 zip，解压后同样跑 `sudo ./install.sh`。
 
 脚本会依次完成：**环境检查 → 编译 → 安装守护进程/PAM → 建加密模板库 → 存登录密码 → 引导录入 5 次指纹 → 安装锁屏代理 → 全链路体检**。
 中途只需要你配合两件事：**输一次登录密码**（写进加密卷）和**按 5 次指纹**（同一根手指、同一位置、同一角度）。
