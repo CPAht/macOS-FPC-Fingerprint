@@ -287,7 +287,7 @@ typedef NS_ENUM(NSInteger, ItemState) {
 @property (nonatomic, assign) BOOL fpOK;
 @property (nonatomic, assign) BOOL loopRunning;
 @property (nonatomic, assign) BOOL paused;
-@property (nonatomic, assign) BOOL loginAgent;
+@property (nonatomic, assign) BOOL loginRunning;   /* 注意：不要叫 loginAgent，会和方法 setLoginAgent: 撞名 */
 @property (nonatomic, assign) NSInteger ryzenIdx;
 @property (nonatomic, copy)   NSString *ryzenName;
 @end
@@ -299,6 +299,11 @@ typedef NS_ENUM(NSInteger, ItemState) {
 - (void)refreshState
 {
     if (getenv("FPC_NOSTATE")) return;
+
+    static CFAbsoluteTime last = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 1.0) return;
+    last = now;
     NSString *pong = getenv("FPC_NOPING") ? nil : FPSend(@"PING", 1.2);
     BOOL ok = [pong isEqualToString:@"OK"];
 
@@ -315,12 +320,18 @@ typedef NS_ENUM(NSInteger, ItemState) {
         }
     }
 
-    BOOL loop = ProcessWithPathContains("/fpccap");
+    /* 服务状态问守护进程，别自己扫进程 —— root 副本的路径和用户态那份不同，
+     * 扫进程容易误判，守护进程的 launchctl 判断才是准的。 */
+    BOOL loop = NO, login = NO;
+    NSString *st = ok ? FPSend(@"SYS STATUS", 2.5) : nil;
+    if ([st hasPrefix:@"OK "]) {
+        for (NSArray *rec in SplitRecords([st substringFromIndex:3])) {
+            if (rec.count < 2) continue;
+            if ([rec[0] isEqualToString:@"loop"])     loop  = [rec[1] isEqualToString:@"1"];
+            if ([rec[0] isEqualToString:@"loginwin"]) login = [rec[1] isEqualToString:@"1"];
+        }
+    }
     BOOL paused = (access("/tmp/.fpc.pause", F_OK) == 0);
-
-    /* 登录窗代理跑的是 /usr/local/libexec/fpc/FpcUnlock 这份 root 副本，
-     * 和 /Applications 里那个用户态代理路径不同，不会误判 */
-    BOOL login = ProcessWithPathContains("/usr/local/libexec/fpc/FpcUnlock");
 
     NSString *prof = ReadText([NSString stringWithFormat:@"%s/active-profile", RYZEN_STATE]);
     NSString *args = ReadText([NSString stringWithFormat:@"%s/active-args", RYZEN_STATE]);
@@ -336,7 +347,7 @@ typedef NS_ENUM(NSInteger, ItemState) {
         self.tplFingers = fingers;
         self.loopRunning = loop;
         self.paused = paused;
-        self.loginAgent = login;
+        self.loginRunning = login;
         self.ryzenIdx = idx;
         self.ryzenName = @[@"自适应", @"静音 60℃", @"续航 55℃", @"性能 85℃"][idx];
 
@@ -522,10 +533,10 @@ typedef NS_ENUM(NSInteger, ItemState) {
 
     Item *i4 = [self addItem:@"指纹与解锁" title:@"开机指纹解锁"
                         desc:@"登录窗按指纹自动登录（需未开 FileVault）" symbol:@"power"];
-    i4.statusText = self.loginAgent ? @"运行中" : @"未启用";
-    i4.state = self.loginAgent ? ItemStateOK : ItemStateOff;
+    i4.statusText = self.loginRunning ? @"运行中" : @"未启用";
+    i4.state = self.loginRunning ? ItemStateOK : ItemStateOff;
     i4.isToggle = YES;
-    i4.toggleOn = self.loginAgent;
+    i4.toggleOn = self.loginRunning;
     i4.toggleAction = ^(BOOL on) { [self setLoginAgent:on]; };
 
     Item *i5 = [self addItem:@"指纹与解锁" title:@"常驻布防"
@@ -1427,6 +1438,14 @@ static long long SysctlLL(const char *key)
 /* 按模型生成卡片墙 */
 - (void)buildContent
 {
+    /* 记住"离顶部多远"，重建后还原，免得刷新一下就把人顶回顶部 */
+    CGFloat keepFromTop = 0;
+    BOOL hadLayout = (NSHeight(self.content.frame) > 1);
+    if (hadLayout) {
+        NSRect vis = self.scroll.contentView.bounds;
+        keepFromTop = MAX(0, NSHeight(self.content.frame) - NSMaxY(vis));
+    }
+
     for (NSView *v in [self.content.subviews copy]) [v removeFromSuperview];
 
     CGFloat W = self.scroll.bounds.size.width;
@@ -1480,6 +1499,10 @@ static long long SysctlLL(const char *key)
     if (total < visH) total = visH;      /* 内容少时贴顶，不要沉到底部 */
     self.content.frame = NSMakeRect(0, 0, W, total);
 
+    /* 新内容默认停在顶部；已有布局则回到原来的位置 */
+    CGFloat wantY = total - visH - (hadLayout ? keepFromTop : 0);
+    wantY = MAX(0, MIN(wantY, MAX(0, total - visH)));
+
     for (NSArray *pair in placed) {
         NSView *v = pair[0];
         CGFloat top = [pair[1] floatValue];
@@ -1488,6 +1511,9 @@ static long long SysctlLL(const char *key)
         v.frame = f;
         [self.content addSubview:v];
     }
+
+    [self.scroll.contentView scrollToPoint:NSMakePoint(0, wantY)];
+    [self.scroll reflectScrolledClipView:self.scroll.contentView];
 }
 
 - (CardView *)cardFor:(Item *)it frame:(NSRect)f
