@@ -35,65 +35,16 @@ $CC $CFLAGS -o "$OUT/fpcprobe" "$SRC/fpcprobe.c" -framework IOKit -framework Cor
 $CC $CFLAGS -o "$OUT/hidprobe" "$SRC/hidprobe.c" -framework IOKit -framework CoreFoundation || true
 echo "   ok"
 
-echo "== 锁屏解锁客户端 =="
-# 安装脚本会以 root 在 build/ 里重编一次，之后这里的产物属主变 root、普通用户删不掉。
-# 删不掉不算错，清一下属主再继续。
-if ! rm -rf "$OUT/FpcUnlock.app" 2>/dev/null; then
-    echo "   note: build/FpcUnlock.app 属主为 root，尝试修正"
-    chown -R "$(id -u):$(id -g)" "$OUT/FpcUnlock.app" 2>/dev/null || true
-    rm -rf "$OUT/FpcUnlock.app" 2>/dev/null || true
-fi
-mkdir -p "$OUT/FpcUnlock.app/Contents/MacOS"
-cp "$HERE/FpcUnlock.app/Contents/Info.plist" "$OUT/FpcUnlock.app/Contents/Info.plist"
+echo "== 锁屏解锁 agent（裸二进制，装到 /usr/local/libexec/fpc/FpcUnlock）=="
+# 解锁 agent 是常驻进程，不依赖任何 GUI 容器。
 $CC -fobjc-arc $CFLAGS \
     -framework Cocoa -framework Security -framework OpenDirectory \
     -framework ApplicationServices -framework IOKit \
-    -o "$OUT/FpcUnlock.app/Contents/MacOS/FpcUnlock" "$SRC/FpcUnlock.m"
-codesign --force --deep --sign - "$OUT/FpcUnlock.app"
-echo "   ok"
-
-echo "== 指纹录入 App =="
-if ! rm -rf "$OUT/FpcEnroll.app" 2>/dev/null; then
-    chown -R "$(id -u):$(id -g)" "$OUT/FpcEnroll.app" 2>/dev/null || true
-    rm -rf "$OUT/FpcEnroll.app" 2>/dev/null || true
-fi
-mkdir -p "$OUT/FpcEnroll.app/Contents/MacOS"
-cp "$HERE/FpcEnroll.app/Contents/Info.plist" "$OUT/FpcEnroll.app/Contents/Info.plist"
-$CC -fobjc-arc $CFLAGS -framework Cocoa \
-    -o "$OUT/FpcEnroll.app/Contents/MacOS/FpcEnroll" "$SRC/FpcEnroll.m"
-codesign --force --deep --sign - "$OUT/FpcEnroll.app"
-echo "   ok"
-
-echo "== 本机控制台（三合一）=="
-if ! rm -rf "$OUT/FpcConsole.app" 2>/dev/null; then
-    chown -R "$(id -u):$(id -g)" "$OUT/FpcConsole.app" 2>/dev/null || true
-    rm -rf "$OUT/FpcConsole.app" 2>/dev/null || true
-fi
-mkdir -p "$OUT/FpcConsole.app/Contents/MacOS" "$OUT/FpcConsole.app/Contents/Resources"
-cp "$HERE/FpcConsole.app/Contents/Info.plist" "$OUT/FpcConsole.app/Contents/Info.plist"
-
-# 图标：画 1024 底图 → 组 iconset → iconutil 出 icns
-$CC -fobjc-arc -O2 -mmacosx-version-min=12.0 -arch "$ARCH" \
-    -o "$OUT/mkicon" "$SRC/mkicon.m" -framework Cocoa -framework CoreGraphics
-rm -rf "$OUT/AppIcon.iconset"
-mkdir -p "$OUT/AppIcon.iconset"
-"$OUT/mkicon" "$OUT/AppIcon.iconset" >/dev/null
-for s in 16 32 128 256 512; do
-    d=$((s * 2))
-    cp "$OUT/AppIcon.iconset/icon_$s.png"   "$OUT/AppIcon.iconset/icon_${s}x${s}.png"
-    cp "$OUT/AppIcon.iconset/icon_$d.png"   "$OUT/AppIcon.iconset/icon_${s}x${s}@2x.png"
-done
-cp "$OUT/AppIcon.iconset/icon_512.png" "$OUT/AppIcon.iconset/icon_512x512.png"
-iconutil -c icns "$OUT/AppIcon.iconset" -o "$OUT/FpcConsole.app/Contents/Resources/AppIcon.icns" 2>/dev/null || \
-    cp "$OUT/AppIcon.iconset/icon_512.png" "$OUT/FpcConsole.app/Contents/Resources/AppIcon.icns"
-rm -rf "$OUT/AppIcon.iconset"
-
-# 录入界面以 FPC_EMBEDDED 编进来，它自己不再带 main
-$CC -fobjc-arc $CFLAGS -DFPC_EMBEDDED -framework Cocoa \
-    -o "$OUT/FpcConsole.app/Contents/MacOS/FpcConsole" \
-    "$SRC/FpcConsole.m" "$SRC/FpcEnroll.m"
-codesign --force --deep --sign - "$OUT/FpcConsole.app"
+    -o "$OUT/FpcUnlock" "$SRC/FpcUnlock.m"
+codesign --force --sign - "$OUT/FpcUnlock"
 echo "   ok"
 
 echo "== 完成 =="
+echo "提示：图形界面请用 FpPowerMenu/ 下的「指纹电源助手」菜单栏 App。"
+echo "      cd FpPowerMenu && swift build --disable-sandbox && ./build_app.sh"
 ls -1 "$OUT"

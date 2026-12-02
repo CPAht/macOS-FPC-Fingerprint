@@ -108,11 +108,51 @@ do_status() {
     printf '密码副本: %s\n' "$pw"
 }
 
+do_adopt() {
+    need_root "$@"
+    # 从另一个 macOS 安装的 System.keychain 里导入加密卷口令，实现多系统共用同一个模板库。
+    # 用法：fpcvault.sh adopt /Volumes/另一系统/Library/Keychains/System.keychain
+    local other="${2:-}"
+    [ -n "$other" ] || die "用法：$0 adopt <另一系统/ Library/Keychains/System.keychain>"
+    [ -f "$other" ] || die "找不到另一个系统的 System.keychain：$other"
+    [ -e "$VAULT" ] || die "本机没有 $VAULT；请先把另一系统的 FpcStore.sparsebundle 复制到相同路径"
+
+    local pass
+    pass="$(security find-generic-password -a "$KACCT" -s "$KSVC" -w "$other" 2>/dev/null)" || {
+        echo "那个 System.keychain 里没有 $KSVC/$KACCT 口令" >&2
+        printf '请输入加密卷口令以导入到本机 System keychain：'
+        read -r pass
+    }
+    [ -n "$pass" ] || die "口令为空"
+
+    security add-generic-password -U -a "$KACCT" -s "$KSVC" \
+        -w "$pass" -l "FPC 模板库口令(多系统共用)" \
+        /Library/Keychains/System.keychain >/dev/null || die "导入 System keychain 失败"
+    unset pass
+
+    echo "口令已导入本机 System keychain"
+    mount_store || die "导入后挂载失败，请检查 sparsebundle 是否完整"
+    local n=$(ls -1 "$MNT/tpl"/*.tpl 2>/dev/null | wc -l | tr -d ' ')
+    echo "共用模板库就绪：$n 枚模板（本机与另一系统共用同一个加密卷）"
+}
+
+do_export_key() {
+    need_root "$@"
+    # 把口令以 base64 打印，供另一系统 adopt 时粘贴（不写盘）。
+    local pass
+    pass="$(security find-generic-password -a "$KACCT" -s "$KSVC" -w \
+        /Library/Keychains/System.keychain 2>/dev/null)" || die "本机 System keychain 无口令"
+    printf '%s' "$pass" | base64
+    unset pass
+}
+
 case "${1:-status}" in
     init)     do_init "$@" ;;
     mount)    mount_store "$@" ;;
     unmount)  do_unmount "$@" ;;
     status)   do_status ;;
     path)     echo "$MNT" ;;
-    *) echo "用法：$0 {init|mount|unmount|status|path}" >&2; exit 2 ;;
+    adopt)    do_adopt "$@" ;;
+    export-key) do_export_key "$@" ;;
+    *) echo "用法：$0 {init|mount|unmount|status|path|adopt <keychain路径>|export-key}" >&2; exit 2 ;;
 esac

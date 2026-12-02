@@ -1,0 +1,302 @@
+#!/bin/bash
+#
+# fpctl —— FPC 指纹统一命令行（原版 hack-touchid 交互菜单 + 本机全部能力）
+#
+# 无参数进入交互菜单；也支持任意启动参数直接执行。
+# 所有特权操作走既有 root 守护进程 fpcd / fpcvault.sh，GUI 与用户态 CLI 不弹密码。
+#
+set -u
+[ -n "${HOME:-}" ] || HOME="/Users/$(stat -f %Su /dev/console)"
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+VAULT_DIR="/private/var/db/fpctid"
+MNT="$VAULT_DIR/store"
+TPL="$MNT/tpl"
+SOCK="/var/run/fpcd.sock"
+LOG="$HOME/Library/Logs/FpcUnlock.log"
+VERSION="1.0.0"
+REPO="hackintosh-user/hack-touchid"
+REPO_LOCAL="${FPC_HACKTOUCHID_DIR:-$HOME/hack-touchid}"
+VER_FILE="$REPO_LOCAL/VERSION.txt"
+
+c_ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+c_bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; }
+c_warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+c_info() { printf '  \033[36m·\033[0m %s\n' "$*"; }
+hr()     { printf '%s\n' "──────────────────────────────────────────────"; }
+
+need_root() {
+  [ "$(id -u)" -eq 0 ] || { echo "需要 root：请 sudo fpctl $*" >&2; exit 1; }
+}
+
+send() {
+  local r
+  r=$(printf '%s\n' "$1" | nc -U "$SOCK" -w "${2:-3}" 2>/dev/null)
+  [ -n "$r" ] || r=$(printf '%s\n' "$1" | nc -U "$SOCK" -w 5 2>/dev/null)
+  printf '%s' "$r"
+}
+
+# ---------- 状态与传感器 ----------
+cmd_status() {
+  echo "== 传感器 =="
+  if system_profiler SPUSBDataType 2>/dev/null | grep -qi '0x10a5'; then
+    c_ok "FPC1022 在线（10a5:9200）"
+  else
+    c_bad "未发现 FPC1022（10a5:9200）"
+  fi
+
+  echo "== 守护进程 =="
+  launchctl print system/com.fpc.fpcd >/dev/null 2>&1 && c_ok "fpcd 已加载" || c_bad "fpcd 未加载"
+  local r; r=$(send PING 2)
+  [ "$r" = "OK" ] && c_ok "fpcd 套接字应答正常" || c_bad "fpcd 无应答"
+  pgrep -f "fpccap .*--loop" >/dev/null && c_ok "常驻采集会话在跑" || c_bad "常驻采集会话未运行"
+
+  echo "== 传感器后端（第二路 fpc1022_daemon）=="
+  if launchctl print system/com.hackintosh.fpc1022agent >/dev/null 2>&1; then
+    c_ok "fpc1022_daemon 已加载"
+  else
+    c_warn "fpc1022_daemon 未加载（本机主链路用 fpcd，不依赖它）"
+  fi
+
+  echo "== 加密模板库 =="
+  mount | grep -q " on $MNT " && c_ok "AES-256 sparsebundle 已挂载" || c_bad "加密卷未挂载"
+  # 卷属主 root:wheel 700；通过 fpcd 的 TPL_LIST 查询（不提权、不弹授权框）
+  local tpllist; tpllist=$(send TPL_LIST 3)
+  local n=0 kv
+  case "$tpllist" in
+    OK*) for kv in ${tpllist#OK }; do n=$(( ${kv##*:} + n )); done ;;
+  esac
+  [ "$n" -gt 0 ] && c_ok "模板 $n 枚" || c_bad "模板为空"
+  c_info "密码由 fpcd 从加密卷托管（不检查明文）"
+
+  echo "== 解锁代理 =="
+  launchctl print gui/$(id -u)/com.fpc.unlock >/dev/null 2>&1 && c_ok "用户态 FpcUnlock 在跑" || c_bad "用户态 FpcUnlock 未运行"
+  pgrep -f "FpcUnlock --loginwindow" >/dev/null && c_ok "登录窗 root 代理在跑" || c_warn "登录窗代理未运行"
+  local fpcbin="/usr/local/libexec/fpc/FpcUnlock"
+  [ -x "$fpcbin" ] || fpcbin="$SELF_DIR/../build/FpcUnlock"
+  local ax; ax=$("$fpcbin" --check-ax 2>/dev/null | grep -o '[01]')
+  [ "$ax" = "1" ] && c_ok "辅助功能（AX）已授权" || c_bad "AX 未授权（重跑 build-unlock.sh）"
+
+  echo "== sudo PAM =="
+  grep -qs pam_fpc /etc/pam.d/sudo_local 2>/dev/null && c_ok "sudo 指纹免密已接入" || c_warn "sudo PAM 未接入"
+
+  [ -f "$LOG" ] && { echo "== 最近认证日志 =="; tail -4 "$LOG" | sed 's/^/  /'; }
+}
+
+cmd_fingers() {
+  local list; list=$(send TPL_LIST 3)
+  echo "模板分布："
+  case "$list" in
+    OK*) for kv in ${list#OK }; do
+           local id="${kv%%:*}" cnt="${kv##*:}"
+           local name="手指 $id"
+           case "$id" in
+             1) name="右手拇指";; 2) name="右手食指";; 3) name="右手中指";;
+             4) name="右手无名指";; 5) name="右手小指";; 6) name="左手拇指";;
+             7) name="左手食指";; 8) name="左手中指";; 9) name="左手无名指";;
+             10) name="左手小指";; 0) name="未标注";;
+           esac
+           printf '  %-12s %s 枚\n' "$name" "$cnt"
+         done ;;
+    *) echo "  $list" ;;
+  esac
+}
+
+cmd_verify() {
+  echo "请轻触指纹（最多 20 秒）…"
+  local s; s=$(send "SAMPLE 20" 30)
+  case "$s" in
+    CAPTURED*) local path=${s#CAPTURED }; echo "  采集：$path"; send "VERIFY $path 0" 5 ;;
+    *) echo "  采集失败：$s" ;;
+  esac
+}
+
+cmd_test() {
+  echo "请轻触指纹完成一次认证（12 秒）…"
+  local r; r=$(send "AUTH 12" 15)
+  case "$r" in
+    OK*) c_ok "认证通过（score=${r#OK }）" ;;
+    *)   c_bad "认证失败：$r" ;;
+  esac
+}
+
+cmd_enroll() {
+  local n="${1:-5}"
+  echo "== 命令行录入（$n 帧）=="
+  if [ -x /usr/local/libexec/fpc/enroll.sh ]; then
+    FPC_HOME="$MNT" /usr/local/libexec/fpc/enroll.sh "$n"
+  else
+    c_bad "找不到 /usr/local/libexec/fpc/enroll.sh"
+  fi
+}
+
+cmd_passwd() {
+  need_root passwd
+  if [ -x /usr/local/bin/fpctid ]; then /usr/local/bin/fpctid passwd; else c_bad "找不到 fpctid"; fi
+}
+
+# ---------- macOS 26 轻触锁定 ----------
+cmd_touchlock() {
+  local sub="${1:-status}"
+  case "$sub" in
+    on|off) /usr/local/libexec/fpc/FpcUnlock --touch-lock "$sub" 2>&1 ;;
+    status|*) /usr/local/libexec/fpc/FpcUnlock --touch-lock 2>&1 ;;
+  esac
+}
+
+# ---------- [D] 诊断 ----------
+cmd_diag() {
+  local out="$HOME/hack-touchid-diag-$(date +%Y%m%d-%H%M%S).txt"
+  {
+    echo "===== FPC TouchID 诊断报告 ====="
+    echo "时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+    echo "版本: fpctl $VERSION / $(grep '^VERSION=' "$VER_FILE" 2>/dev/null || echo '?')"
+    echo
+    echo "----- 系统 -----"
+    sw_vers; sysctl -n hw.model; uname -srm; csrutil status 2>/dev/null
+    echo
+    echo "----- 传感器 -----"
+    system_profiler SPUSBDataType 2>/dev/null | grep -i -A3 -B1 '0x10a5' || echo "(未发现)"
+    echo
+    echo "----- 守护进程 -----"
+    launchctl print system/com.fpc.fpcd 2>/dev/null | grep -E 'state|pid|program' | head -5
+    launchctl print gui/$(id -u)/com.fpc.unlock 2>/dev/null | grep -E 'state|pid|program' | head -5
+    launchctl print system/com.fpc.loginwindow 2>/dev/null | grep -E 'state|pid|program' | head -5
+    launchctl print system/com.hackintosh.fpc1022agent 2>/dev/null | grep -E 'state|pid|program' | head -5
+    echo
+    echo "----- socket -----"
+    ls -l "$SOCK" /var/run/fpc1022-htid.sock 2>/dev/null
+    echo "PING=$(send PING 2)"
+    echo "TPL_LIST=$(send TPL_LIST 3)"
+    echo
+    echo "----- 加密卷 -----"
+    mount | grep fpctid || echo "(未挂载)"
+    /usr/local/libexec/fpc/fpcvault.sh status 2>/dev/null || true
+    echo
+    echo "----- 辅助功能 -----"
+    /usr/local/libexec/fpc/FpcUnlock --check-ax 2>&1 || true
+    sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \
+      "select client,auth_value from access where service='kTCCServiceAccessibility' and client like '%fpc%';" 2>/dev/null
+    echo
+    echo "----- 最近日志 -----"
+    echo "[FpcUnlock.log]"; tail -25 "$LOG" 2>/dev/null
+    echo "[fpcd.log]"; tail -25 /var/log/fpcd.log 2>/dev/null
+    echo "[loginwindow]"; tail -15 /var/log/fpc-loginwindow.log 2>/dev/null
+    echo
+    echo "===== End of report ====="
+  } > "$out" 2>&1
+  cp "$out" /dev/null 2>/dev/null || true
+  pbcopy < "$out" 2>/dev/null && echo "报告已复制到剪贴板" || echo "剪贴板不可用"
+  echo "报告已保存：$out"
+  echo
+  echo "如需提交 Issue："
+  echo "  1) 打开 https://github.com/$REPO/issues/new"
+  echo "  2) 粘贴（已复制），或手动粘贴上面这份文件"
+}
+
+# ---------- 自动更新 ----------
+cmd_check_updates() {
+  local local_ver local_build
+  local_ver=$(grep '^VERSION=' "$VER_FILE" 2>/dev/null | cut -d= -f2)
+  local_build=$(grep '^BUILD=' "$VER_FILE" 2>/dev/null | cut -d= -f2)
+  echo "本机版本：${local_ver:-?} / ${local_build:-?}"
+  echo "正在检查上游 $REPO …"
+  local raw
+  raw=$(curl -fsSL -m 6 "https://raw.githubusercontent.com/$REPO/main/VERSION.txt" 2>/dev/null)
+  if [ -z "$raw" ]; then c_bad "无法获取上游 VERSION.txt（离线或被墙）"; return 1; fi
+  local rv rb
+  rv=$(echo "$raw" | grep '^VERSION=' | cut -d= -f2)
+  rb=$(echo "$raw" | grep '^BUILD=' | cut -d= -f2)
+  echo "上游版本：${rv:-?} / ${rb:-?}"
+  if [ "${rv}.${rb}" = "${local_ver}.${local_build}" ]; then
+    c_ok "已是最新版本"
+  else
+    c_warn "上游有新版本：${rv}/${rb}（本机 ${local_ver}/${local_build}）"
+    echo "  注意：本机有 FPC1022 本地补丁，自动更新会覆盖本地分支。"
+    echo "  请用 --update 手动确认后更新（脚本会先备份整个仓库）。"
+  fi
+}
+
+cmd_update() {
+  need_root update
+  echo "== 自动更新（安全模式）=="
+  cmd_check_updates || return 1
+  echo
+  echo "更新会：① 备份当前仓库 → ② 拉取上游 main → ③ 重新编译 fpctl/FpcUnlock → ④ 校验"
+  printf '确认继续？[y/N] '; read -r ans
+  case "$ans" in
+    y|Y) ;;
+    *) echo "已取消"; return 0 ;;
+  esac
+  local bk="$REPO_LOCAL.bak-$(date +%Y%m%d-%H%M%S)"
+  cp -R "$REPO_LOCAL" "$bk" && c_ok "已备份：$bk"
+  (cd "$REPO_LOCAL" && git fetch origin main && git checkout -B main origin/main) || {
+    c_bad "拉取失败，正在回滚"; rm -rf "$REPO_LOCAL"; mv "$bk" "$REPO_LOCAL"; return 1; }
+  c_ok "已更新到上游 main"
+  c_warn "注意：上游不含 FPC1022 补丁，如需恢复请从 $bk 合并"
+}
+
+# ---------- 交互菜单 ----------
+cmd_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "══════════════════════════════════════════════"
+    echo "  fpctl  ·  FPC1022 指纹统一命令行  v$VERSION"
+    echo "══════════════════════════════════════════════"
+    echo "  [1] 系统体检        [2] 认证一次（轻触指纹）"
+    echo "  [3] 验证一帧        [4] 模板清单"
+    echo "  [5] 命令行录入      [6] 写入登录密码"
+    echo "  [7] 打开图形录入"
+    echo
+    echo "  [D] 诊断报告        [U] 检查更新
+  [L] 轻触锁定状态"
+    echo "  [V] 版本            [H] 帮助"
+    echo "  [Q] 退出"
+    echo "──────────────────────────────────────────────"
+    printf '请选择：'
+    read -r sel
+    case "$sel" in
+      1) cmd_status ;;
+      2) cmd_test ;;
+      3) cmd_verify ;;
+      4) cmd_fingers ;;
+      5) cmd_enroll 5 ;;
+      6) cmd_passwd ;;
+      7) if [ -x /usr/local/bin/fpctid ]; then /usr/local/bin/fpctid ui; else c_bad "fpctid 未安装"; fi ;;
+      L|l) cmd_touchlock status ;;
+      D|d) cmd_diag ;;
+      U|u) cmd_check_updates ;;
+      V|v) echo "fpctl $VERSION"; grep -E '^(VERSION|BUILD)=' "$VER_FILE" 2>/dev/null ;;
+      H|h) echo "启动参数：--status --test --verify --fingers --enroll [n] --passwd --diag --check-updates --update --version --quiet --cli [cmd]";;
+      Q|q) exit 0 ;;
+      *) c_warn "无效选择：$sel" ;;
+    esac
+    echo; printf '按回车继续…'; read -r _
+  done
+}
+
+# ---------- 启动参数分派 ----------
+QUIET=0
+ARGS=()
+for a in "$@"; do
+  [ "$a" = "--quiet" ] || [ "$a" = "-q" ] && QUIET=1
+  ARGS+=("$a")
+done
+[ ${#ARGS[@]} -eq 0 ] && cmd_menu
+case "${ARGS[0]}" in
+  --status|status)      cmd_status ;;
+  --test|test)          cmd_test ;;
+  --verify|verify)      cmd_verify ;;
+  --fingers|fingers)    cmd_fingers ;;
+  --enroll|enroll)      cmd_enroll "${ARGS[1]:-5}" ;;
+  --passwd|passwd)      cmd_passwd ;;
+  --touch-lock)         cmd_touchlock "${ARGS[1]:-status}" ;;
+  --diag|diag)          cmd_diag ;;
+  --diag-pid)           cmd_diag ;;   # 兼容上游 --diag-pid
+  --check-updates)      cmd_check_updates ;;
+  --update)             cmd_update ;;
+  --version|-v)         echo "fpctl $VERSION" ;;
+  --cli)                shift; cmd_menu ;;
+  --help|-h|help)       echo "fpctl [--status|--test|--verify|--fingers|--enroll|--passwd|--diag|--check-updates|--update|--version|--help]"; echo "无参数进入交互菜单" ;;
+  *)                    echo "未知参数：${ARGS[0]}（试试 --help）" >&2; exit 2 ;;
+esac

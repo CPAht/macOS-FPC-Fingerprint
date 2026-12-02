@@ -12,11 +12,9 @@
 set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-APP="$HERE/build/FpcUnlock.app"
-BIN="$APP/Contents/MacOS/FpcUnlock"
-PLIST="$HERE/src/FpcUnlock-Info.plist"
-[ -f "$PLIST" ] || PLIST="$HERE/FpcUnlock.app/Contents/Info.plist"
-TARGET="/Applications/FpcUnlock.app"
+# 解锁 agent 已整合：不再生成独立 .app，改为裸二进制装到 libexec。
+BIN="$HERE/build/FpcUnlock"
+TARGET="/usr/local/libexec/fpc/FpcUnlock"
 
 # ============================ root 阶段 ============================
 # 由用户阶段通过 do shell script 同步调用：跑完才返回，不残留任何常驻作业。
@@ -28,30 +26,27 @@ if [ "${1:-}" = "--root" ]; then
     fi
     GROUP_=$(/usr/bin/id -gn "$UNAME_" 2>/dev/null || echo staff)
 
-    CDHASH=$(codesign -dvvv "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2; exit}')
+    CDHASH=$(codesign -dvvv "$BIN" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2; exit}')
     [ -n "$CDHASH" ] || { echo "取不到 cdhash，签名可能失败" >&2; exit 1; }
 
     # 停掉旧实例；bootout 是异步的，等它真的消失
     /bin/launchctl bootout "gui/$UID_/com.fpc.unlock" 2>/dev/null || true
-    pkill -TERM -f "$TARGET/Contents/MacOS/FpcUnlock" 2>/dev/null || true
+    pkill -TERM -f "$TARGET" 2>/dev/null || true
     i=0
-    while pgrep -f "$TARGET/Contents/MacOS/FpcUnlock" >/dev/null 2>&1 && [ "$i" -lt 15 ]; do
+    while pgrep -f "$TARGET" >/dev/null 2>&1 && [ "$i" -lt 15 ]; do
         i=$((i + 1)); sleep 0.2
     done
     # 还在就上 KILL：留着旧进程会导致装了新包却仍跑旧二进制
-    if pgrep -f "$TARGET/Contents/MacOS/FpcUnlock" >/dev/null 2>&1; then
-        pkill -KILL -f "$TARGET/Contents/MacOS/FpcUnlock" 2>/dev/null || true
+    if pgrep -f "$TARGET" >/dev/null 2>&1; then
+        pkill -KILL -f "$TARGET" 2>/dev/null || true
         sleep 0.5
     fi
-    if pgrep -f "$TARGET/Contents/MacOS/FpcUnlock" >/dev/null 2>&1; then
-        echo "错误：旧实例杀不掉，请手动结束该进程后再装" >&2
-        exit 1
-    fi
 
-    /bin/rm -rf "$TARGET"
-    /usr/bin/ditto "$APP" "$TARGET"
-    /usr/sbin/chown -R root:wheel "$TARGET"
-    /bin/chmod -R go-w "$TARGET"
+    /bin/mkdir -p "$(/usr/bin/dirname "$TARGET")"
+    /bin/rm -f "$TARGET"
+    /bin/cp -f "$BIN" "$TARGET"
+    /usr/sbin/chown root:wheel "$TARGET"
+    /bin/chmod 755 "$TARGET"
     /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
 
     # ---- LaunchAgent：按当前用户动态生成，不再写死 gui/501 与 /Users/ht ----
@@ -66,7 +61,7 @@ if [ "${1:-}" = "--root" ]; then
     <string>com.fpc.unlock</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$TARGET/Contents/MacOS/FpcUnlock</string>
+        <string>$TARGET</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -143,12 +138,7 @@ for a in "$@"; do
     esac
 done
 
-echo "== 1. 编译 =="
-# 只清这一个产物：build/ 下还有 build.sh 编译好的 fpcd / fpccap / pam_fpc.so，
-# 以前这里 rm -rf build 会把它们一起删掉。
-/bin/rm -rf "$APP"
-/bin/mkdir -p "$APP/Contents/MacOS"
-/bin/cp "$PLIST" "$APP/Contents/Info.plist"
+echo "== 1. 编译解锁 agent（裸二进制）=="
 mkdir -p "$HERE/build"
 CC_LOG="$HERE/build/.compile.log"
 if ! clang -fobjc-arc -O2 -mmacosx-version-min=12.0 -arch "$(uname -m)" \
@@ -160,8 +150,8 @@ if ! clang -fobjc-arc -O2 -mmacosx-version-min=12.0 -arch "$(uname -m)" \
     exit 1
 fi
 grep -v deprecated "$CC_LOG" | head -5 || true
-codesign --force --deep --sign - "$APP"
-NEW_HASH=$(codesign -dvvv "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2; exit}')
+codesign --force --sign - "$BIN"
+NEW_HASH=$(codesign -dvvv "$BIN" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2; exit}')
 echo "   cdhash=$NEW_HASH"
 
 echo "== 2. 提权安装 =="
@@ -213,7 +203,7 @@ FRESH=$(tail -n +"$((BEFORE + 1))" "$LOG" 2>/dev/null || true)
 case "$FRESH" in
     *"尚未授予辅助功能权限"*)
         echo "   检测到未授权，正在打开系统设置…"
-        "$TARGET/Contents/MacOS/FpcUnlock" --request-ax >/dev/null 2>&1 || true
+        "$TARGET" --request-ax >/dev/null 2>&1 || true
         open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null || true
         echo "   请在「隐私与安全性 › 辅助功能」里勾上 FpcUnlock。"
         echo "   勾上后无需重启程序，2 秒内会自动生效。"

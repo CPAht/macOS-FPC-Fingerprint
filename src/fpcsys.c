@@ -142,7 +142,7 @@ const char *fpc_home_of(uid_t uid)
     static char buf[512];
     struct passwd *pw = getpwuid(uid);
     if (pw && pw->pw_dir) { snprintf(buf, sizeof buf, "%s", pw->pw_dir); return buf; }
-    return "/Users/ht";
+    return "/tmp";
 }
 
 /* ------------------------------------------------------------------ */

@@ -2,7 +2,7 @@
 # upgrade-daemon.sh — 升级 fpcd + FpcUnlock，并修复 FPC 辅助功能授权
 #
 # 用法（终端里执行一次，指纹/密码只输这一次）：
-#   sudo /Users/ht/WorkBuddy/2026-11-29-22-38-18/macos-fpc-fingerprint/upgrade-daemon.sh
+#   sudo ./upgrade-daemon.sh
 #
 # 做了三件事：
 #   1. 安装新版 fpcd（新增 SYS OCGET / OCSET 等）并重启守护进程；
@@ -52,12 +52,23 @@ fi
 echo "== 3/4 修复辅助功能授权（TCC csreq）=="
 CDHASH=$(/usr/bin/codesign -dv --verbose=4 /usr/local/libexec/fpc/FpcUnlock 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2; exit}')
 if [ -n "$CDHASH" ]; then
-    /usr/bin/csreq -r "cdhash H\"$CDHASH\"" -b /tmp/fpc-unlock.csreq
+    # csreq 的 -r 后面必须是"文件名"或 -r- 表示从 stdin 读 requirement；
+    # 直接 -r "cdhash H..." 会当成文件名而失败，必须用管道喂给 -r-。
+    printf 'cdhash H"%s"\n' "$CDHASH" | /usr/bin/csreq -r- -b /tmp/fpc-unlock.csreq || {
+        echo "  错误：csreq 生成失败" >&2; exit 1;
+    }
     HEX=$(/usr/bin/xxd -p /tmp/fpc-unlock.csreq | /usr/bin/tr -d '\n')
+    [ -n "$HEX" ] || { echo "  错误：csreq blob 为空" >&2; exit 1; }
     /usr/bin/sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \
         "UPDATE access SET csreq=X'$HEX', auth_value=2, auth_reason=4, last_modified=CAST(strftime('%s','now') AS INTEGER) WHERE service='kTCCServiceAccessibility' AND client='com.fpc.unlock';" || \
         echo "  警告：TCC 更新失败（SIP 完整开启时 root 也改不了），请到 系统设置 → 隐私与安全性 → 辅助功能 手动勾选 FpcUnlock。"
-    echo "  授权 cdhash = $CDHASH"
+    NOW=$(/usr/bin/sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \
+        "select hex(csreq) from access where service='kTCCServiceAccessibility' and client='com.fpc.unlock';")
+    if [ "$NOW" = "$HEX" ]; then
+        echo "  TCC 授权已更新：cdhash $CDHASH"
+    else
+        echo "  警告：TCC 未生效，当前仍是 $NOW"
+    fi
     /usr/bin/killall -HUP tccd 2>/dev/null || true
 else
     echo "  警告：取不到 cdhash，跳过 TCC 修复"

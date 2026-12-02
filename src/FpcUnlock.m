@@ -23,11 +23,16 @@
 #import <sys/stat.h>
 #import <unistd.h>
 #import <time.h>
+#import <sys/sysctl.h>
 
 static NSString *const kService = @"com.fpc.unlock";
 static NSString *const kAccount = @"login-password";
 static NSString *const kDefaultsEnabled = @"FpcUnlockEnabled";
 static NSString *const kDefaultsSystemDialog = @"FpcSystemDialogEnabled";
+/* macOS 26 Tahoe「轻触锁定」：未锁屏时轻触指纹 → 合成 Ctrl+Cmd+Q 锁屏。
+ * 该特性仅在 Darwin >= 25（macOS 26+）生效，本机 15.x 只做 dormant 实现。 */
+static NSString *const kDefaultsTouchLock = @"FpcTouchLockEnabled";
+static NSString *const kTouchLockFlagPath = @"/Library/Application Support/FPC/touch_lock_enabled";
 
 static void flog(NSString *fmt, ...)
 {
@@ -107,45 +112,161 @@ static BOOL bundleAllowed(NSString *bid)
             @"com.apple.diskmanagement",       /* 磁盘工具 */
             @"com.apple.Passwords",            /* 密码 App */
             @"com.apple.keychainaccess",       /* 钥匙串访问 */
+            @"com.apple.coreautha",            /* 钥匙串"机密信息"授权框 */
+            @"com.apple.securityagent",        /* SecurityAgent 另一种 bundle id 写法 */
+            @"com.apple.authorizationhost",    /* 授权桥接进程 */
+            @"com.apple.coreauthd",            /* 授权守护进程 */
         ]];
     });
     return bid && [set containsObject:bid];
 }
 
 /* 前台焦点是不是"空的密码框"。返回 bundle id，不是则返回 nil。 */
-static NSString *focusedSecureField(pid_t *pidOut, BOOL *emptyOut, NSString **roleOut)
+/* 判断一个 AX 元素是不是"密码框"。
+ * 原版只认 role==AXSecureTextField；但 SwiftUI / PlugInKit 面板里的安全输入框
+ * 实际是 role=AXTextField + subrole=AXSecureTextField，只读 role 会漏掉
+ * 系统设置、Passwords.app、钥匙串访问这些新界面。这里两种都认。 */
+static BOOL elementIsSecureField(AXUIElementRef el, BOOL *emptyOut)
 {
-    AXUIElementRef sys = AXUIElementCreateSystemWide();
-    CFTypeRef field = NULL;
-    AXError e = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &field);
-    CFRelease(sys);
-    if (e != kAXErrorSuccess || !field) return nil;
-
-    pid_t pid = 0;
-    AXUIElementGetPid((AXUIElementRef)field, &pid);
-
-    CFTypeRef role = NULL;
-    AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXRoleAttribute, &role);
-    BOOL secure = role && CFGetTypeID(role) == CFStringGetTypeID()
+    if (!el) return NO;
+    CFTypeRef role = NULL, sub = NULL;
+    AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role);
+    AXUIElementCopyAttributeValue(el, kAXSubroleAttribute, &sub);
+    BOOL roleOK = role && CFGetTypeID(role) == CFStringGetTypeID()
                && CFEqual(role, CFSTR("AXSecureTextField"));
-    if (roleOut) *roleOut = role ? [NSString stringWithString:(__bridge NSString *)role] : nil;
+    BOOL subOK  = sub  && CFGetTypeID(sub)  == CFStringGetTypeID()
+               && CFEqual(sub,  CFSTR("AXSecureTextField"));
     if (role) CFRelease(role);
+    if (sub) CFRelease(sub);
+    if (!roleOK && !subOK) return NO;
 
     BOOL empty = YES;
-    if (secure) {
-        CFTypeRef val = NULL;
-        if (AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXValueAttribute, &val) == kAXErrorSuccess && val) {
-            if (CFGetTypeID(val) == CFStringGetTypeID())
-                empty = (CFStringGetLength((CFStringRef)val) == 0);
-            CFRelease(val);
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXValueAttribute, &val) == kAXErrorSuccess && val) {
+        if (CFGetTypeID(val) == CFStringGetTypeID())
+            empty = (CFStringGetLength((CFStringRef)val) == 0);
+        CFRelease(val);
+    }
+    if (emptyOut) *emptyOut = empty;
+    return YES;
+}
+
+/* 焦点元素拿不到时的有界递归兜底：沿 AXChildren 找第一个安全输入框。
+ * depth<=8、budget<=800 节点，避免卡在某个畸形 AX 树里。 */
+#define AX_WALK_MAX_DEPTH 8
+#define AX_WALK_MAX_NODES 800
+static AXUIElementRef findSecureFieldRecursive(AXUIElementRef root, int depth, int *budget)
+{
+    if (!root || depth > AX_WALK_MAX_DEPTH || (*budget)-- <= 0) return NULL;
+    BOOL empty = NO;
+    if (elementIsSecureField(root, &empty)) return CFRetain(root);
+
+    CFTypeRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &kids) == kAXErrorSuccess
+        && kids && CFGetTypeID(kids) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)kids;
+        CFIndex n = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < n && *budget > 0; i++) {
+            AXUIElementRef kid = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+            AXUIElementRef hit = findSecureFieldRecursive(kid, depth + 1, budget);
+            if (hit) { CFRelease(kids); return hit; }
         }
     }
-    CFRelease(field);
+    if (kids) CFRelease(kids);
+    return NULL;
+}
 
-    if (!secure) return nil;
-    if (pidOut) *pidOut = pid;
-    if (emptyOut) *emptyOut = empty;
-    return [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier ?: @"";
+/* 候选进程：前台 layer-0 窗口 owner + 系统级焦点 app。
+ * 不读窗口标题，所以不需要屏幕录制权限。 */
+static NSString *focusedSecureField(pid_t *pidOut, BOOL *emptyOut, NSString **roleOut)
+{
+    NSMutableArray<NSNumber *> *candidates = [NSMutableArray array];
+
+    CFArrayRef wins = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (wins) {
+        for (CFIndex i = 0; i < CFArrayGetCount(wins); i++) {
+            CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(wins, i);
+            CFNumberRef layerRef = CFDictionaryGetValue(d, kCGWindowLayer);
+            int layer = 0;
+            if (layerRef) CFNumberGetValue(layerRef, kCFNumberIntType, &layer);
+            if (layer != 0) continue;
+            CFNumberRef pidRef = CFDictionaryGetValue(d, kCGWindowOwnerPID);
+            int p = 0;
+            if (pidRef && CFNumberGetValue(pidRef, kCFNumberIntType, &p) && p > 0)
+                [candidates addObject:@(p)];
+        }
+        CFRelease(wins);
+    }
+
+    /* coreautha 的钥匙串授权框不出现在 layer-0 窗口列表，用系统级焦点补一路 */
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    CFTypeRef focusedApp = NULL;
+    if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &focusedApp) == kAXErrorSuccess
+        && focusedApp) {
+        pid_t p = 0;
+        AXUIElementGetPid((AXUIElementRef)focusedApp, &p);
+        if (p > 0 && ![candidates containsObject:@(p)]) [candidates addObject:@(p)];
+        CFRelease(focusedApp);
+    }
+    CFRelease(sys);
+
+    for (NSNumber *num in candidates) {
+        pid_t pid = num.intValue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        NSString *bid = app.bundleIdentifier ?: @"";
+        if (!bundleAllowed(bid)) continue;
+
+        AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+        if (!appEl) continue;
+
+        AXUIElementRef found = NULL;
+        /* 1) 直接取焦点元素 */
+        CFTypeRef focused = NULL;
+        if (AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess
+            && focused) {
+            BOOL empty = NO;
+            if (elementIsSecureField((AXUIElementRef)focused, &empty)) {
+                found = CFRetain((AXUIElementRef)focused);
+                if (emptyOut) *emptyOut = empty;
+            }
+            CFRelease(focused);
+        }
+        /* 2) 焦点拿不到 / 不是密码框 → 从焦点窗口递归 */
+        if (!found) {
+            CFTypeRef win = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &win) == kAXErrorSuccess && win) {
+                int budget = AX_WALK_MAX_NODES;
+                found = findSecureFieldRecursive((AXUIElementRef)win, 0, &budget);
+                CFRelease(win);
+            }
+        }
+        /* 3) 还没有 → 从整个 app 递归（PlugInKit 面板可能没有 focusedWindow） */
+        if (!found) {
+            int budget = AX_WALK_MAX_NODES;
+            found = findSecureFieldRecursive(appEl, 0, &budget);
+        }
+        CFRelease(appEl);
+
+        if (found) {
+            /* 递归命中时重新读一次空值 */
+            if (found) {
+                BOOL empty = YES;
+                CFTypeRef val = NULL;
+                if (AXUIElementCopyAttributeValue(found, kAXValueAttribute, &val) == kAXErrorSuccess && val) {
+                    if (CFGetTypeID(val) == CFStringGetTypeID())
+                        empty = (CFStringGetLength((CFStringRef)val) == 0);
+                    CFRelease(val);
+                }
+                if (emptyOut) *emptyOut = empty;
+            }
+            if (roleOut) *roleOut = @"AXSecureTextField";
+            if (pidOut) *pidOut = pid;
+            CFRelease(found);
+            return bid;
+        }
+    }
+    return nil;
 }
 
 
@@ -321,6 +442,38 @@ static BOOL typePassword(NSString *pw, CGEventTapLocation tap)
     return typePasswordRaw(pw, tap);
 }
 
+/* ---------------- macOS 26 轻触锁定（Darwin>=25 门控） ---------------- */
+static BOOL osIsTahoeOrNewer(void)
+{
+    int major = 0;
+    size_t len = sizeof(major);
+    if (sysctlbyname("kern.osrelease", &major, &len, NULL, 0) != 0) return NO;
+    return major >= 25;
+}
+
+static BOOL touchLockEnabled(void)
+{
+    if (!osIsTahoeOrNewer()) return NO;
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:kDefaultsTouchLock]) return NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:kTouchLockFlagPath];
+}
+
+/* 合成 Ctrl+Cmd+Q（系统锁屏快捷键）。需要辅助功能权限。 */
+static void postLockShortcut(void)
+{
+    if (!AXIsProcessTrusted()) return;
+    CGKeyCode q = 0x0C;
+    CGEventFlags f = kCGEventFlagMaskControl | kCGEventFlagMaskCommand;
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, q, true);
+    CGEventRef up   = CGEventCreateKeyboardEvent(NULL, q, false);
+    if (!down || !up) { if (down) CFRelease(down); if (up) CFRelease(up); return; }
+    CGEventSetFlags(down, f);
+    CGEventSetFlags(up, f);
+    CGEventPost(kCGSessionEventTap, down);
+    CGEventPost(kCGSessionEventTap, up);
+    CFRelease(down); CFRelease(up);
+}
+
 /* 等解锁，最多 seconds 秒 */
 static BOOL waitUnlock(int seconds)
 {
@@ -422,7 +575,6 @@ static Controller *gController;
     flog(@"%@", s);
     dispatch_async(dispatch_get_main_queue(), ^{
         self.status.stringValue = s;
-        self.item.button.toolTip = s;
     });
 }
 
@@ -479,35 +631,17 @@ static Controller *gController;
     info.frame = NSMakeRect(24, 16, 512, 100);
     [self.window.contentView addSubview:info];
 
-    self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *icon = [NSImage imageWithSystemSymbolName:@"touchid" accessibilityDescription:@"FPC 指纹"];
-    if (!icon) icon = [NSImage imageWithSystemSymbolName:@"lock.fill" accessibilityDescription:@"FPC 指纹"];
-    icon.template = YES;
-    icon.size = NSMakeSize(18, 18);
-    self.item.button.image = icon;
-    NSMenu *menu = [NSMenu new];
-    NSMenuItem *show = [[NSMenuItem alloc] initWithTitle:@"显示设置" action:@selector(show:) keyEquivalent:@""];
-    show.target = self;
-    [menu addItem:show];
-    NSMenuItem *stop = [[NSMenuItem alloc] initWithTitle:@"停止解锁" action:@selector(stopAll:) keyEquivalent:@""];
-    stop.target = self;
-    [menu addItem:stop];
-    NSMenuItem *dlg = [[NSMenuItem alloc] initWithTitle:@"系统认证框代填" action:@selector(toggleDialog:) keyEquivalent:@""];
-    dlg.target = self;
-    dlg.state = [[NSUserDefaults standardUserDefaults] boolForKey:kDefaultsSystemDialog]
-              ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:dlg];
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"退出" action:@selector(quit:) keyEquivalent:@""];
-    quit.target = self;
-    [menu addItem:quit];
-    self.item.menu = menu;
-
+    /* 状态栏指纹图标已移除：解锁引擎继续后台运行，不再显示菜单图标，
+       也不再启动时弹设置窗口。功能入口统一由 Mac小助手的指纹页提供。 */
     /* 系统认证框代填默认开启；它是白名单受限的，不会碰网页密码框 */
     if ([[NSUserDefaults standardUserDefaults] objectForKey:kDefaultsSystemDialog] == nil)
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kDefaultsSystemDialog];
 
-    [self show:nil];
+    /* 需要设置窗口时用 FpcUnlock --settings 打开，默认不打扰 */
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"FpcShowSettingsOnLaunch"]) {
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"FpcShowSettingsOnLaunch"];
+        [self show:nil];
+    }
 
     if (!AXIsProcessTrusted()) {
         [self log:@"尚未授予辅助功能权限，请点“辅助功能授权”"];
@@ -661,10 +795,16 @@ static Controller *gController;
      * 避免密码框失焦→重新聚焦时反复触发。 */
     pid_t dialogPid = 0;
     CFAbsoluteTime dialogAt = 0;
+    BOOL lastLocked = NO;   /* 诊断：记录锁屏状态翻转 */
 
     while (self.armed) {
         @autoreleasepool {
-            if (screenLocked()) {
+            BOOL lockedNow = screenLocked();
+            if (lockedNow != lastLocked) {
+                flog(@"锁屏状态变化：%@", lockedNow ? @"已锁定" : @"已解锁");
+                lastLocked = lockedNow;
+            }
+            if (lockedNow) {
                 /* ---------------- 锁屏：保持原有已验证流程 ---------------- */
                 if (!episode) {
                     episode = YES;
@@ -750,6 +890,24 @@ static Controller *gController;
                 hinted = NO;
                 failures = 0;
                 reveals = 0;
+            }
+
+            /* ---------------- macOS 26 轻触锁定 ----------------
+             * 未锁屏、无密码框、开关打开时：短认证窗口采到任意指纹即触发锁屏。
+             * 只在 Darwin>=25 生效；本机 15.x 永远走不到这里。 */
+            static CFAbsoluteTime touchLockAt = 0;
+            if (touchLockEnabled() && CFAbsoluteTimeGetCurrent() - touchLockAt > 5.0) {
+                NSString *tlReply = nil;
+                int tlrc = fpcAuth(4, &tlReply, NULL);
+                if (tlrc == 0) {
+                    touchLockAt = CFAbsoluteTimeGetCurrent();
+                    flog(@"轻触锁定：指纹通过(%@)，合成 Ctrl+Cmd+Q", tlReply);
+                    [self log:@"轻触锁定：正在锁屏"];
+                    postLockShortcut();
+                    usleep(1200000);
+                    if (!screenLocked()) flog(@"轻触锁定未生效，请检查辅助功能授权");
+                    continue;
+                }
             }
 
             if (![[NSUserDefaults standardUserDefaults] boolForKey:kDefaultsSystemDialog]) {
@@ -865,8 +1023,9 @@ static void postKey(pid_t pid, CGKeyCode code, BOOL down, int mode)
 {
     CGEventRef e = CGEventCreateKeyboardEvent(NULL, code, down);
     if (!e) return;
-    if (mode == 0) CGEventPostToPid(pid, e);
-    else           CGEventPost(kCGHIDEventTap, e);
+    if (mode == 0)      CGEventPostToPid(pid, e);
+    else if (mode == 2) CGEventPost(kCGSessionEventTap, e);
+    else                CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
 }
 
@@ -890,6 +1049,9 @@ static BOOL typeToPidEx(pid_t pid, NSString *pw, int mode)
     if (mode == 0) {
         CGEventPostToPid(pid, down);
         CGEventPostToPid(pid, up);
+    } else if (mode == 2) {
+        CGEventPost(kCGSessionEventTap, down);
+        CGEventPost(kCGSessionEventTap, up);
     } else {
         CGEventPost(kCGHIDEventTap, down);
         CGEventPost(kCGHIDEventTap, up);
@@ -917,14 +1079,28 @@ static void blankFieldForPid(pid_t pid, int mode)
     CGEventSetFlags(a, kCGEventFlagMaskCommand);
     CGEventRef b = CGEventCreateKeyboardEvent(NULL, 0x00, false);
     CGEventSetFlags(b, kCGEventFlagMaskCommand);
-    if (mode == 0) { CGEventPostToPid(pid, a); CGEventPostToPid(pid, b); }
-    else           { CGEventPost(kCGHIDEventTap, a); CGEventPost(kCGHIDEventTap, b); }
+    if (mode == 0)      { CGEventPostToPid(pid, a); CGEventPostToPid(pid, b); }
+    else if (mode == 2) { CGEventPost(kCGSessionEventTap, a); CGEventPost(kCGSessionEventTap, b); }
+    else                { CGEventPost(kCGHIDEventTap, a); CGEventPost(kCGHIDEventTap, b); }
     CFRelease(a); CFRelease(b);
 
     usleep(120000);
     postKey(pid, 0x33, true,  mode);        /* Delete */
     postKey(pid, 0x33, false, mode);
     usleep(120000);
+}
+
+/* 开机登录窗没有用户会话，/dev/console 属主是 root；从登录窗偏好里取上次用户名，
+ * 在"还没出现密码框"时先替用户选中账号，再输密码。 */
+static NSString *loginUserName(void)
+{
+    NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:@"FpcLoginUser"];
+    if (u.length > 0) return u;
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+                           @"/Library/Preferences/com.apple.loginwindow.plist"];
+    u = prefs[@"lastUserName"];
+    if ([u isKindOfClass:[NSString class]] && u.length > 0) return u;
+    return @"";
 }
 
 static void loginWindowMode(void)
@@ -945,15 +1121,44 @@ static void loginWindowMode(void)
         flog(@"登录窗指纹通过（%@），loginwindow pid=%d", reply, (int)lw);
         wakeDisplay();
 
-        /* 第一轮：投给 loginwindow 自己（最精准）。
-         * 若 3 秒后还停在登录窗，说明事件被 TCC 丢了，清空密码框改走 HID。 */
-        BOOL entered = NO;
-        for (int round = 0; round < 2 && !entered; round++) {
-            if (round == 1) {
-                if (lw > 0) blankFieldForPid(lw, 0);
-                flog(@"第一轮注入无效，改走 HID 通道重试");
+        /* 锁屏时密码框天然有焦点；开机登录窗可能停在选择用户那一步。
+         * 先探测密码框，没有就输入上次用户名并回车，把密码框唤出来。 */
+        pid_t fieldPid = 0;
+        BOOL fieldEmpty = NO;
+        NSString *fieldRole = nil;
+        NSString *fieldBid = focusedSecureField(&fieldPid, &fieldEmpty, &fieldRole);
+        flog(@"登录窗密码框探测：%@ pid=%d empty=%d",
+             fieldBid ?: @"未发现", (int)fieldPid, (int)fieldEmpty);
+        if (fieldBid == nil && lw > 0) {
+            NSString *user = loginUserName();
+            if (user.length > 0) {
+                flog(@"未发现密码框，先选用户：%@", user);
+                typeToPidEx(lw, user, 2);
+                sleep(1);
+                fieldPid = 0; fieldEmpty = NO; fieldRole = nil;
+                fieldBid = focusedSecureField(&fieldPid, &fieldEmpty, &fieldRole);
+                flog(@"选用户后密码框探测：%@ pid=%d empty=%d",
+                     fieldBid ?: @"未发现", (int)fieldPid, (int)fieldEmpty);
+            } else {
+                flog(@"取不到上次用户名，无法预先选用户");
             }
-            BOOL ok = typeToPidEx(lw, pw, round);
+        }
+
+        /* 三条通道依次尝试：
+         * 0 = 直投 loginwindow；2 = 登录窗会话事件通道（LoginWindow LaunchAgent
+         *     专用，root system daemon 拿不到这个上下文）；1 = HID 兜底。
+         * 每轮之间清空密码框，避免密码叠成两遍。 */
+        BOOL entered = NO;
+        int modes[3] = { 0, 2, 1 };   /* 直投 → 会话通道 → HID */
+        for (int round = 0; round < 3 && !entered; round++) {
+            if (round == 1) {
+                if (lw > 0) blankFieldForPid(lw, modes[0]);
+                flog(@"直投无效，改走登录窗会话事件通道重试");
+            } else if (round == 2) {
+                if (lw > 0) blankFieldForPid(lw, modes[1]);
+                flog(@"会话事件通道无效，改走 HID 通道重试");
+            }
+            BOOL ok = typeToPidEx(lw, pw, modes[round]);
             if (!ok) break;
 
             for (int i = 0; i < 15; i++) {          /* 每轮最多等 3 秒 */
@@ -1008,6 +1213,29 @@ int main(int argc, char *argv[])
             BOOL ok = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
             printf("AX=%d\n", ok ? 1 : 0);
             return ok ? 0 : 1;
+        }
+        /* macOS 26 轻触锁定开关：写入开关文件 + defaults 标志。
+         * 仅 Darwin>=25 生效；本机 15.x 也可写入，等升级后自动生效。 */
+        if (argc >= 3 && strcmp(argv[1], "--touch-lock") == 0) {
+            BOOL on = strcmp(argv[2], "on") == 0;
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm createDirectoryAtPath:[kTouchLockFlagPath stringByDeletingLastPathComponent]
+          withIntermediateDirectories:YES attributes:nil error:nil];
+            if (on) [@"" writeToFile:kTouchLockFlagPath atomically:YES];
+            else    [fm removeItemAtPath:kTouchLockFlagPath error:nil];
+            [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDefaultsTouchLock];
+            printf("touch-lock=%s tahoe=%d\n", on ? "on" : "off", osIsTahoeOrNewer() ? 1 : 0);
+            return 0;
+        }
+        if (argc >= 2 && strcmp(argv[1], "--touch-lock") == 0) {
+            BOOL flag = [[NSFileManager defaultManager] fileExistsAtPath:kTouchLockFlagPath];
+            BOOL def  = [[NSUserDefaults standardUserDefaults] boolForKey:kDefaultsTouchLock];
+            printf("touch-lock=%s (flag=%d defaults=%d tahoe=%d)\n",
+                   (flag && def) ? "on" : "off", flag, def, osIsTahoeOrNewer() ? 1 : 0);
+            return 0;
+        }
+        if (argc >= 2 && strcmp(argv[1], "--settings") == 0) {
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"FpcShowSettingsOnLaunch"];
         }
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
