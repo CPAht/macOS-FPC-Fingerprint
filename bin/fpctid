@@ -1,0 +1,223 @@
+#!/bin/bash
+#
+# fpctid —— FPC 指纹一体命令行（sudo / 锁屏 / 系统认证框）
+#
+# 设计合并自两套实现：
+#   采集/匹配/sudo：本机已验证的 FPC 用户态栈（TLS-PSK + 相关匹配）
+#   加密卷/密码托管：hack-touchid 的 vol 方案（改为 sparsebundle）
+#
+#   fpctid status        全链路体检
+#   fpctid test          请求一次认证（轻触指纹）
+#   fpctid passwd        把登录密码写进加密卷
+#   fpctid enroll [n]    引导式录入
+#   fpctid verify        采一帧与库内模板比对
+#   fpctid vault ...     加密卷管理
+#
+set -u
+
+# launchd / sudo 环境下 HOME 可能为空，按控制台登录用户补上
+[ -n "${HOME:-}" ] || HOME="/Users/$(stat -f %Su /dev/console)"
+
+VAULT_DIR="/private/var/db/fpctid"
+MNT="$VAULT_DIR/store"
+TPL="$MNT/tpl"
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="$HOME/Library/Logs/FpcUnlock.log"
+
+# ---- 定位可执行文件：安装位置 → 仓库内 build/ → PATH ----
+find_bin() {
+    for c in "${FPC_BIN_DIR:-}" "/usr/local/bin/$1" "/usr/local/sbin/$1" \
+             "$SELF_DIR/../build/$1" "$SELF_DIR/$1"; do
+        [ -n "$c" ] && [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+    done
+    command -v "$1" 2>/dev/null
+}
+FPCCAP=$(find_bin fpccap)     || true
+FPCMATCH=$(find_bin fpcmatch) || true
+
+# ---- 定位卷管理脚本 ----
+VAULT_SH=""
+for c in /usr/local/libexec/fpc/fpcvault.sh "$SELF_DIR/fpcvault.sh" \
+         "$SELF_DIR/../bin/fpcvault.sh" "$SELF_DIR/../lib/fpcvault.sh"; do
+    [ -f "$c" ] && { VAULT_SH="$c"; break; }
+done
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] && return 0
+    exec sudo -p "需要管理员权限，请输入密码（或轻触指纹）：" "$0" "$@"
+}
+
+c_ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+c_bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; }
+c_warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+
+vault_mounted() { mount | grep -q " on $MNT "; }
+
+cmd_status() {
+    need_root status
+
+    echo "== 硬件 =="
+    if system_profiler SPUSBDataType 2>/dev/null | grep -qi "0x10a5"; then
+        local pid
+        pid=$(system_profiler SPUSBDataType 2>/dev/null | grep -o "0x9[0-9a-f]\{3\}" | head -1)
+        c_ok "FPC 传感器在线（10a5:${pid#0x}）"
+    else
+        c_bad "没找到 10a5:xxxx（USB 未枚举、被占用，或不是 FPC 模组）"
+    fi
+
+    echo "== 守护进程 =="
+    if launchctl print system/com.fpc.fpcd >/dev/null 2>&1; then
+        c_ok "com.fpc.fpcd 已加载（pid $(pgrep -x fpcd | head -1)）"
+    else
+        c_bad "com.fpc.fpcd 未加载"
+    fi
+    if [ -S /var/run/fpcd.sock ]; then
+        local r
+        r=$(printf 'PING\n' | nc -U /var/run/fpcd.sock -w 2 2>/dev/null | head -1)
+        [ "$r" = "OK" ] && c_ok "认证套接字应答正常" || c_bad "套接字存在但无应答"
+    else
+        c_bad "认证套接字不存在"
+    fi
+    pgrep -f "fpccap .*--loop" >/dev/null && c_ok "常驻布防会话在跑（锁屏可取图）" || c_bad "常驻布防会话未运行"
+
+    echo "== 加密模板库 =="
+    if vault_mounted; then
+        c_ok "已挂载：$MNT"
+        local n=$(ls -1 "$TPL"/*.tpl 2>/dev/null | wc -l | tr -d ' ')
+        [ "$n" -gt 0 ] && c_ok "模板 $n 个" || c_bad "模板为空（先跑 sudo fpctid enroll）"
+        [ -f "$MNT/password.txt" ] && c_ok "登录密码已在卷内" || c_warn "卷内没有 password.txt（锁屏无法代填）"
+    else
+        c_bad "未挂载（守护进程启动时会自动挂）"
+    fi
+
+    echo "== sudo（PAM）=="
+    if grep -qs "pam_fpc" /etc/pam.d/sudo_local 2>/dev/null; then
+        c_ok "sudo_local 已接入 pam_fpc"
+    else
+        c_bad "sudo_local 未接入（重跑 sudo ./install.sh）"
+    fi
+
+    echo "== 锁屏 / 系统认证代理 =="
+    if pgrep -f "/Applications/FpcUnlock.app/Contents/MacOS/FpcUnlock" >/dev/null; then
+        c_ok "FpcUnlock 在跑"
+    else
+        c_bad "FpcUnlock 未运行（重跑 ./build-unlock.sh）"
+    fi
+    local tcc
+    tcc=$(sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+        "select auth_value from access where service='kTCCServiceAccessibility' and client='com.fpc.unlock';" 2>/dev/null)
+    if [ "$tcc" = "2" ]; then
+        c_ok "辅助功能已授权（cdhash 与当前二进制匹配）"
+    elif [ -z "$tcc" ]; then
+        c_bad "TCC 里没有记录：去系统设置勾选一次，或重跑 ./build-unlock.sh"
+    else
+        c_bad "辅助功能被拒绝（auth_value=${tcc}）"
+    fi
+
+    echo "== 最近一次认证 =="
+    [ -f "$LOG" ] && tail -4 "$LOG" | sed 's/^/  /'
+}
+
+cmd_vault() {
+    need_root vault "$@"
+    [ -n "$VAULT_SH" ] || { echo "找不到 fpcvault.sh"; exit 1; }
+    bash "$VAULT_SH" "${1:-status}"
+}
+
+cmd_passwd() {
+    need_root passwd "$@"
+    vault_mounted || { [ -n "$VAULT_SH" ] && bash "$VAULT_SH" mount >/dev/null; } || { echo "加密卷挂载失败"; exit 1; }
+    local p1 p2
+    read -r -s -p "输入 macOS 登录密码：" p1; echo
+    read -r -s -p "再输一次：" p2; echo
+    [ "$p1" = "$p2" ] || { echo "两次不一致，未写入"; exit 1; }
+    if dscl . -authonly "$(stat -f %Su /dev/console)" "$p1" 2>/dev/null; then
+        printf '%s' "$p1" > "$MNT/password.txt"
+        chown root:wheel "$MNT/password.txt"; chmod 600 "$MNT/password.txt"
+        echo "已写入加密卷（$(( ${#p1} )) 字节）"
+    else
+        echo "系统账号校验失败，未写入"
+        exit 1
+    fi
+}
+
+cmd_enroll() {
+    need_root enroll "$@"
+    vault_mounted || { [ -n "$VAULT_SH" ] && bash "$VAULT_SH" mount >/dev/null; } || exit 1
+    local script="$SELF_DIR/../enroll.sh"
+    [ -x "$script" ] || script="/usr/local/libexec/fpc/enroll.sh"
+    [ -x "$script" ] || { echo "找不到 enroll.sh（在仓库根目录运行，或重跑 install.sh）"; exit 1; }
+    FPC_HOME="$MNT" "$script" "${1:-5}"
+    echo "模板已进入加密卷：$(ls -1 "$TPL"/*.tpl 2>/dev/null | wc -l | tr -d ' ') 个"
+}
+
+cmd_verify() {
+    need_root verify "$@"
+    vault_mounted || { [ -n "$VAULT_SH" ] && bash "$VAULT_SH" mount >/dev/null; } || exit 1
+    [ -n "$FPCCAP" ] && [ -n "$FPCMATCH" ] || { echo "找不到 fpccap / fpcmatch"; exit 1; }
+    local tmp=/tmp/.fpctid-verify.pgm
+    : > /tmp/.fpc.pause; sleep 2
+    trap 'rm -f /tmp/.fpc.pause' EXIT INT TERM
+    echo "请按下手指…"
+    if "$FPCCAP" "$tmp" 20 >/dev/null 2>&1; then
+        "$FPCMATCH" verify "$TPL" "$tmp" 0.52
+    else
+        echo "取图失败"
+        exit 1
+    fi
+    rm -f /tmp/.fpc.pause
+}
+
+cmd_test() {
+    echo "请求一次认证（15 秒内轻触指纹）…"
+    local out first pw
+    out=$(printf 'AUTH 15\nPASSWORD\n' | nc -U /var/run/fpcd.sock -w 20 2>/dev/null)
+    first=$(printf '%s\n' "$out" | sed -n '1p')
+    pw=$(printf '%s\n' "$out" | sed -n '2p')
+    case "$first" in
+        OK*)
+            echo "指纹通过：$first"
+            if [ -n "$pw" ] && [ "${pw#FAIL}" = "$pw" ]; then
+                echo "密码下发正常（${#pw} 字节，内容不显示）"
+            else
+                echo "密码未下发：${pw:-空}（先执行 sudo fpctid passwd）"
+            fi
+            ;;
+        *) echo "未通过：${first:-无应答}" ;;
+    esac
+}
+
+cmd_install() {
+    need_root install "$@"
+    install -d -m 0755 -o root -g wheel /usr/local/bin /usr/local/libexec/fpc
+    install -m 0755 -o root -g wheel "$SELF_DIR/fpctid" /usr/local/bin/fpctid
+    [ -f "$SELF_DIR/fpcvault.sh" ] && \
+        install -m 0755 -o root -g wheel "$SELF_DIR/fpcvault.sh" /usr/local/libexec/fpc/fpcvault.sh
+    echo "已安装：/usr/local/bin/fpctid"
+}
+
+case "${1:-status}" in
+    status)  cmd_status ;;
+    vault)   shift; cmd_vault "$@" ;;
+    passwd)  cmd_passwd ;;
+    enroll)  shift; cmd_enroll "$@" ;;
+    verify)  cmd_verify ;;
+    test)    cmd_test ;;
+    install) cmd_install ;;
+    version) echo "fpctid 2.0" ;;
+    *)
+        cat <<EOF
+用法：fpctid <命令>
+
+  status            全链路体检（硬件/守护进程/加密卷/PAM/代理/授权）
+  test              请求一次认证（轻触指纹）
+  vault [status|mount|unmount]
+                    查看或手动管理加密模板库
+  passwd            把登录密码写入加密卷（锁屏代填用）
+  enroll [次数]     引导式录入指纹（默认 5 次）
+  verify            采集一次并与库内模板比对
+  install           安装本命令与卷管理脚本
+  version           版本
+EOF
+        ;;
+esac
