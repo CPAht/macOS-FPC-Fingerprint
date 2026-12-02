@@ -1,7 +1,7 @@
 # macOS FPC 指纹 —— 让黑苹果用上机身自带的指纹
 
 给 **Fingerprint Cards（`10a5:xxxx`）** 指纹模组写的 macOS 用户态驱动与认证栈：
-**sudo 免密、锁屏指纹解锁、系统认证框代填密码**。
+**sudo 免密、锁屏指纹解锁、开机登录窗指纹解锁、十指独立录入（带图形界面）、系统认证框代填密码**。
 
 不装 kext，不改内核，不需要关闭 SIP。纯用户态 + PAM + Accessibility。
 
@@ -26,8 +26,10 @@ sudo ./install.sh
 
 > 不用 git 也行：到 [Tags](https://github.com/CPAht/macOS-FPC-Fingerprint/tags) 下 `v1.0.0` 的 zip，解压后同样跑 `sudo ./install.sh`。
 
-脚本会依次完成：**环境检查 → 编译 → 安装守护进程/PAM → 建加密模板库 → 存登录密码 → 引导录入 5 次指纹 → 安装锁屏代理 → 全链路体检**。
+脚本会依次完成：**环境检查 → 编译 → 安装守护进程/PAM → 建加密模板库 → 存登录密码 → 引导录入 5 次指纹 → 安装锁屏代理 → 安装开机解锁代理 → 全链路体检**。
 中途只需要你配合两件事：**输一次登录密码**（写进加密卷）和**按 5 次指纹**（同一根手指、同一位置、同一角度）。
+
+想给别的手指单独录，装完双击 `~/Applications/FpcEnroll.app`，有图形界面。
 
 ```
 前置：Xcode Command Line Tools（xcode-select --install）
@@ -47,7 +49,7 @@ sudo -k; sudo -v          # 应先提示按指纹，而不是 Password:
 |---|---|
 | `--rebuild` | 强制重新编译 |
 | `--no-enroll` | 跳过录入（已有模板时本来就会跳过） |
-| `--no-unlock` | 只做 sudo 指纹，不装锁屏代理 |
+| `--no-unlock` | 只做 sudo 指纹，不装锁屏/开机代理 |
 | `--yes` | 全自动，不做交互确认 |
 
 ---
@@ -65,17 +67,20 @@ sudo -k; sudo -v          # 应先提示按指纹，而不是 Password:
 | 5 | **系统认证框代填**（系统设置上锁 / Finder 解锁 / 安装器 / 磁盘工具 / 密码 App / 钥匙串访问） | 🟡 | 白名单 bundle + 焦点二次校验，只在密码框为空时注入 | 已实现；极少数自绘密码框识别不到 |
 | 6 | **加密模板库** | ✅ | 64MB AES-256 sparsebundle，挂载点 `root:wheel 700`，口令 32 字节随机数入 System keychain | 12 个模板 SHA-256 校验一致 |
 | 7 | **密码托管** | ✅ | 密码存卷内 `password.txt`（root 600），指纹通过后由守护进程在**同一条连接**下发 | 未认证连接请求返回 `FAIL bad-request` |
-| 8 | **自适应学习** | ✅ | 认证成功且分数够高时入库新姿态，上限 12 个 | 越用越顺，按偏一点也能过 |
+| 8 | **自适应学习** | ✅ | 认证成功且分数够高时入库新姿态；单指上限 8、全库上限 56 | 越用越顺，按偏一点也能过 |
 | 9 | **常驻布防** | ✅ | 开机即握手并 `--loop` 待命，锁屏后才握手这颗传感器不上报 | 已验证：锁屏后能收到手指事件 |
 | 10 | **统一体检** | ✅ | `sudo fpctid status` 一次看硬件/守护/卷/PAM/代理/TCC | 全绿 |
 | 11 | **一键安装 / 卸载** | ✅ | `install.sh` / `uninstall.sh`，自动识别用户、路径、产物位置 | 换机实测通过 |
 | 12 | **图形管理员授权框用指纹** | ❌ | 结构性做不到，见下文第 4 节 | 已改走 sudo，脚本不再弹框 |
-| 13 | **FileVault 预启动解锁** | ❌ | 预启动阶段没有用户态、没有 PAM 会话 | 不可能 |
-| 14 | **多指 / 多用户** | ❌ | 模板库按机器单用户设计 | 未做 |
+| 13 | **FileVault 预启动解锁** | ❌ | 预启动阶段没有用户态、没有 PAM 会话 | 不可能（**未开 FileVault 的开机解锁见第 15 条**） |
+| 14 | **十指独立录入（图形 App）** | ✅ | `FpcEnroll.app`：左手/右手各五指，实时显示指纹图、质量、与基准帧一致度，弱帧直接丢弃并提示往哪边挪 | 左手食指 5 次一次录成，模板落库 `f02_01..05.tpl` |
+| 15 | **开机登录窗指纹解锁** | 🟡 | root `LaunchDaemon` 常驻，检测 `/dev/console` 属主为 `root` 即判定在登录窗，指纹通过后把密码注入 `loginwindow` | 已装好并在跑，**待重启实测** |
+| 16 | **多用户 / 快速切换用户** | ❌ | 模板库与代理按单用户设计 | 未做 |
 
 ### 几个值得说的点
 
-- **112×88 的图，怎么认出人**：不做细节点（一张图只能提 4 个，NBIS 的 `bozorth3` 最少要 10 个，得分恒为 0），改用**归一化互相关**：±36px / ±16° 半尺度粗搜 + 0.5° 精修，单模板约 110ms，12 模板全遍历约 1.3s。
+- **112×88 的图，怎么认出人**：不做细节点（一张图只能提 4 个，NBIS 的 `bozorth3` 最少要 10 个，得分恒为 0），改用**归一化互相关**：±36px / ±16° 半尺度粗搜 + 0.5° 精修。单模板实测约 **50ms**，所以模板多了以后改成 **8 线程并行遍历**，全库 56 个最坏约 0.4s。
+- **十根手指怎么区分**：模板按 `f<手指>_<序号>.tpl` 命名（1–5 左手拇指到小指，6–10 右手），匹配时并行遍历全库、记下命中的是哪根手指。旧版没分指的 `tpl_XX.tpl` 记作手指 `0`，可以在录入 App 里一键迁移。
 - **锁屏后 USB 不认设备**：这颗传感器上电后不主动上报，必须先握手再等事件。所以守护进程开机就 `--loop` 常驻布防，锁屏时只是"等令牌"，不是"重新打开设备"。
 - **PAM 怎么做到"不挡着输密码"**：`sufficient` 模块一旦等待就会把 `Password:` 顶掉。这里在等待期间盯终端输入队列，用户一敲键盘立刻返回 `PAM_IGNORE`，字符留在缓冲区交给 `pam_opendirectory`，一个都不丢。
 - **不装 kext**：全程 IOKit 用户态 + TLS 1.2-PSK，系统升级不会因为 kext 签名/版本对不上而崩。
@@ -105,6 +110,10 @@ sudo -k; sudo -v          # 应先提示按指纹，而不是 Password:
 | 15 | 客户端退出了守护线程还在空转 | 每次按键白等 10 秒 | 没探测连接是否已断 | ✅ `poll()` 挂断探测，立刻释放 |
 | 16 | 安装任务反复重跑 | 客户端被杀循环 | `launchctl submit` 带保活语义 | ✅ 明确 `bootout`，改同步提权 |
 | 17 | 方向提示永远为空 | "请往  挪一点" | `hint="$hint左"` 触发同一个 bash 3.2 bug | ✅ `${hint}左` |
+| 18 | 录入时第一次按压老是白按 | 日志 `丢弃：一致度 0.00`，然后才 `第 1 帧 ok` | 首帧被立为**基准帧**后，又拿它和自己算一致度（恒为 0），< 0.42 被当"换位置"丢掉 | ✅ 加 `fresh` 标记，基准帧本身跳过一致性检查 |
+| 19 | 改完代码 `build.sh` 静默半途退出 | 前面的产物是新的，`FpcEnroll` 还是旧的 | 安装时以 root 重编过 `build/FpcUnlock.app`，属主变 root，`rm -rf` 失败触发 `set -e` | ✅ 删除失败先 `chown` 再删，失败也不中断 |
+| 20 | `/Applications/FpcEnroll.app` 删不掉（root 也删不掉） | `Operation not permitted` | macOS 13+ 的 **App 管理保护**：非授权进程不能替换/删除已存在的 system App 目录下的 `.app` | ✅ 录入 App 装到 `~/Applications`；root 用的副本压成单文件放 `/usr/local/libexec/fpc/` |
+| 21 | 登录窗代理日志一直是空的 | `AX=0`，看不出到底跑没跑 | `flog()` 只写 `$HOME/Library/Logs`，root 的 `$HOME` 是 `/var/root`，没人会去翻；`StandardOutPath` 收不到 | ✅ `flog()` 同时写 stderr，launchd 收进 `/var/log/fpc-loginwindow.log` |
 
 ---
 
@@ -113,10 +122,10 @@ sudo -k; sudo -v          # 应先提示按指纹，而不是 Password:
 | 项 | 为什么 | 有没有绕法 |
 |---|---|---|
 | **图形管理员授权框**（带挂锁的弹窗） | SecurityAgent 先把用户名密码收齐，通过 `AuthorizationEnvironment` 交给 authd，`/etc/pam.d/authorization` 里是 `use_first_pass` —— **PAM 被调用时密码早就输完了**。真正能在弹框阶段驱动生物识别的是另一条 `authorization_la` 栈，由 authd 按 Touch ID 硬件挑选，本机没有，永远走密码栈 | 只能绕：从终端发起的操作都走 sudo（已接指纹）。第三方 App 自己弹的框仍要密码。**不要**把 `pam_fpc` 硬塞进 `authorization`：那会让指纹通过直接跳过密码校验，等于把密码框变摆设 |
-| **FileVault 预启动解锁** | 预启动阶段没有用户态进程、没有 PAM、没有 Accessibility | 无 |
+| **FileVault 预启动解锁** | 预启动阶段没有用户态进程、没有 PAM、没有 Accessibility，efilogin 里跑不了这套东西 | 无。**但如果没开 FileVault**，开机后直接进用户态 `loginwindow`，这条路是通的（见第 15 条能力） |
 | **非 FPC 模组**（ELAN / Goodix / Synaptics） | 协议、命令集、加密方式完全不同 | 无，得另写驱动 |
 | **自绘密码框** | 不是标准 `AXSecureTextField`，AX 拿不到焦点 | 无 |
-| **多用户 / 快速切换用户** | 模板库与代理按单用户设计 | 未验证 |
+| **多用户 / 快速切换用户** | 模板库与代理按单用户设计，模板按"手指"编号而不是"用户+手指" | 未验证 |
 | **系统大版本升级后失效** | 升级会重置 TCC，部分版本改 PAM 行为 | 重跑 `./build-unlock.sh` 重新授权 |
 | **传感器面积限制** | 5.6×4.4mm，按压位置漂移 >2mm 就拒 | 多按几次触发自适应学习；录入时严格同位置同角度 |
 | **本机 root 被攻破** | 密码在卷内，root 可读；加密防的是关机/换系统后被读 | 威胁模型里不包含"本机 root 已被拿下" |
@@ -129,13 +138,19 @@ sudo -k; sudo -v          # 应先提示按指纹，而不是 Password:
 # 体检（硬件 / 守护进程 / 加密卷 / PAM / 代理 / TCC）
 sudo fpctid status
 
+# 图形录入界面（十指随便挑，能看清录了几遍、位置偏不偏）
+fpctid ui
+
+# 每根手指各录了几个
+fpctid fingers
+
 # 单测一次认证（会有提示，轻触指纹）
 sudo fpctid test
 
 # 改登录密码（写进加密卷，会先用 OpenDirectory 校验）
 sudo fpctid passwd
 
-# 重新录入（默认 5 次）
+# 命令行重新录入（默认 5 次，可带手指编号 1–10）
 sudo fpctid enroll 5
 
 # 采一帧和库内模板比对，看分数
@@ -145,10 +160,27 @@ sudo fpctid verify
 sudo fpctid vault status|mount|unmount
 ```
 
+### 图形录入界面
+
+双击 `~/Applications/FpcEnroll.app`（或 `fpctid ui`）。左边一列十根手指，右边是录入面板：
+
+- 顶部显示 **已录入几个模板 / 还能再录几次**（单指上限 8）
+- 中间是 **传感器实时图像**，按上去就能看到自己的指纹
+- 四个数字跟着按压变化：**图像质量**、**与基准帧一致度**
+- 下面一排圆点是本次录入进度，**弱点/错位的帧会被丢掉**，日志里直接写"往左挪""往下挪""手指转正"
+- 底部：`开始录入` / `验证一次` / `删除本指` / `迁移旧模板` / `关闭`
+
+| 手指编号 | 1–5 | 6–10 | 0 |
+|---|---|---|---|
+| 含义 | 左手 拇指→小指 | 右手 拇指→小指 | 旧版未分指的 `tpl_XX.tpl` |
+
+> 旧模板可以在 App 里点「迁移旧模板」，归到实际在用的那根手指上。
+
 | 场景 | 操作 |
 |---|---|
 | 终端提权 | `sudo 任意命令` → 看到 `[指纹] 按手指直接通过，或直接输入密码` → 按手指 |
 | 先按手指再敲命令 | 15 秒内 `sudo` 不再提示，直接过 |
+| 开机登录（**未开 FileVault**） | 开机到登录窗直接轻触指纹，密码自动代填并回车 |
 | 锁屏解锁 | `Control+Command+Q` → 轻触指纹 |
 | 系统设置上锁 / Finder 解锁 / 安装器 | 密码框出来时直接按指纹 |
 
@@ -167,10 +199,17 @@ sudo fpctid vault status|mount|unmount
                                     │ 令牌（score ≥ 0.52）
                                     ▼
    sudo ──► pam_fpc.so ──► AUTH ──► fpcd（root LaunchDaemon）
-                                     │   ├─ 遍历加密卷内 12 个模板
+                                     │   ├─ 遍历加密卷内模板（8 线程并行）
    锁屏/认证框 ──► FpcUnlock.app ────┤   ├─ 相关匹配（±36px / ±16° → 0.5°）
-   （用户态，AX 权限）  AUTH/PASSWORD│   ├─ 自适应学习（上限 12）
+   （用户态，AX 权限）  AUTH/PASSWORD│   ├─ 自适应学习（单指 8 / 全库 56）
                                      │   └─ 令牌签发 / 密码下发
+   开机登录窗 ──► FpcUnlock           │
+   --loginwindow（root，无 AX）      │
+        │  /dev/console 属主==root   │
+        └──── AUTH ─────────────────►│
+                                     ▼
+                    FpcEnroll.app ──►│  ENROLL_BEGIN / RECORD
+                    （用户态 GUI）    │  ENROLL_COMMIT（root 代写模板）
                                      ▼
                            /private/var/db/fpctid/store
                            AES-256 sparsebundle（tpl/ + password.txt）
@@ -183,6 +222,17 @@ sudo fpctid vault status|mount|unmount
 | `PING` | `OK` | 存活探测 |
 | `AUTH <timeout> [lookback]` | `OK <score>` / `FAIL no-finger` | `timeout=0` 只查令牌；`lookback` 允许回看 N 秒内已签发的令牌 |
 | `PASSWORD` | `<明文>` / `FAIL bad-request` | **只在同一条连接刚通过 AUTH 后有效**，PAM 模块从不发这条 |
+| `RECORD <timeout>` | `OK <路径> <质量> <对比度> <一致度> <角度> <dx> <dy>` / `FAIL no-finger\|low-quality\|weak` | 抓一帧进暂存区，弱帧直接删掉并把偏移回给界面 |
+| `ENROLL_BEGIN <手指>` | `OK` | 开始一次录入，清空暂存区、解除布防 |
+| `ENROLL_COMMIT <手指>` | `OK <新增> <该指总数>` | 暂存帧全部转成模板 `f%02d_%02d.tpl` 并写进加密卷 |
+| `ENROLL_ABORT` | `OK` | 放弃本次录入，恢复布防 |
+| `SAMPLE <timeout>` | `OK <路径>` | 抓一张只用于验证的图，不入库 |
+| `VERIFY <路径> <手指>` | `OK <score>` / `FAIL` | 拿单帧和指定手指的模板比一次 |
+| `TPL_LIST` | `OK 0:12 2:5` | 每根手指的模板数（`0` = 旧版未分指） |
+| `TPL_DEL <手指>` | `OK <删除数>` | 删掉某根手指的全部模板 |
+| `TPL_MIGRATE <手指>` | `OK <迁移数>` | 把旧版 `tpl_*.tpl` 归到指定手指 |
+
+> 录入类命令只接受 `uid==0` 或安装时 `-o <uid>` 指定的那个用户 —— 普通进程不能凭空往模板库里塞指纹。
 
 ---
 
@@ -194,6 +244,8 @@ sudo fpctid vault status|mount|unmount
 4. 模板与密码都在加密卷里，关机或从 Windows/Linux 启动时读不到。
 5. 卷口令 32 字节随机数，存 System keychain，用户态进程读不到。
 6. PAM 模块只做"通过/不通过"，拿不到密码；密码只发给刚通过指纹的那条连接。
+7. **开机登录窗代理**只在本机 `/dev/console` 属主为 `root`（即"还没人登录"）时动作，一旦有人登录立刻停手，不会在你桌面里乱打字。
+8. 录入类命令只认 root 和 `-o` 指定的那个用户，防止普通进程往模板库里塞指纹。
 
 ---
 
@@ -206,6 +258,7 @@ sudo fpctid vault status|mount|unmount
 | 架构 | x86_64 / arm64 均可编译（本项目在 Renoir 黑苹果上开发） |
 | 依赖 | Xcode Command Line Tools；无第三方库、无 kext |
 | 机型 | 任意黑苹果 / 非 T2 机器；白苹果自带 Touch ID 的不需要它 |
+| 开机指纹解锁 | **必须没开 FileVault**（`fdesetup status` 为 `Off`）。开了 FileVault 就卡在预启动固件阶段，用户态代码根本没机会跑 |
 
 查你的传感器：
 
@@ -224,15 +277,16 @@ install-core.sh     只装组件（守护进程 + PAM）
 uninstall.sh        卸载（--purge 连数据一起删）
 build.sh            编译全部组件到 ./build
 build-unlock.sh     编译并安装 FpcUnlock.app（改锁屏逻辑后必用）
-enroll.sh           引导式录入（会提示往哪边挪）
+enroll.sh           命令行引导式录入（会提示往哪边挪）
 selftest.sh         门限标定：本人 3 次 + 未录入手指 1 次
 verify.sh           采一帧比对
 capture.sh          采一枚指纹存 PNG（调参用）
 src/fpccap.c        USB 采集（IOKit + TLS1.2-PSK），支持 --loop
 src/fpcimg.c/.h     图像解码、降采样、相关匹配
-src/fpcd.c          守护进程：常驻会话、令牌、自适应学习、密码下发
+src/fpcd.c          守护进程：常驻会话、令牌、多指模板、录入协议、密码下发
+src/FpcEnroll.m     图形录入 App（十指选择、实时预览、质量门、方向提示）
 src/pam_fpc.c       PAM 模块（sudo）
-src/FpcUnlock.m     锁屏 / 认证框代理（AX + CGEvent）
+src/FpcUnlock.m     锁屏 / 认证框 / 开机登录窗代理（AX + CGEvent）
 src/fpcproto.h      协议与阈值
 bin/fpctid          统一命令行
 bin/fpcvault.sh     加密卷管理
@@ -250,9 +304,13 @@ docs/排障.md         症状 → 命令 对照表
 | `/usr/local/lib/pam/pam_fpc.so` | PAM 模块 |
 | `/usr/local/bin/fpctid` | 统一命令行 |
 | `/Applications/FpcUnlock.app` | 锁屏 / 认证框代理（LaunchAgent） |
+| `~/Applications/FpcEnroll.app` | 图形录入 App（放用户目录，见坑 #20） |
+| `/usr/local/libexec/fpc/FpcUnlock` | 开机登录窗代理用的单文件副本（root LaunchDaemon） |
+| `/Library/LaunchDaemons/com.fpc.loginwindow.plist` | 开机解锁代理 |
 | `/private/var/db/fpctid/FpcStore.sparsebundle` | 加密卷（模板 + 密码） |
 | `/private/var/db/fpctid/store` | 挂载点（root 700） |
 | `/var/log/fpcd.log`、`/var/log/pam_fpc.log` | 日志 |
+| `/var/log/fpc-loginwindow.log` | 开机解锁日志（重启后先看这个） |
 
 ---
 
@@ -262,10 +320,12 @@ docs/排障.md         症状 → 命令 对照表
 |---|---|---|
 | sudo 一直要密码 | `sudo fpctid status`、`tail -20 /var/log/pam_fpc.log` | 看是不是 `FAIL no-finger`（没抓到手指）还是根本没调用 |
 | 锁屏没反应 | `tail -30 ~/Library/Logs/FpcUnlock.log` | 多半是辅助功能授权失效 → 重跑 `./build-unlock.sh` |
-| 指纹全失灵 | `ls /tmp/.fpc.pause` | 残留的"让出传感器"标记 → `sudo rm -f /tmp/.fpc.pause` |
+| 指纹全失灵 | `ls /tmp/.fpc.pause` | 残留的"让出传感器"标记。**别用 rm**（会被拦），让守护进程自己解：`printf 'ENROLL_ABORT\n' \| nc -U /var/run/fpcd.sock -w 3` |
 | 取图总失败 | `pgrep -fl "fpccap --loop"` | 常驻会话占着设备；录入/标定脚本会自动 pause |
 | 分数偏低（<0.52） | `sudo fpctid verify` | 手指太干/太湿、按压位置漂移；重录一次 |
 | 卷没挂上 | `sudo fpctid vault status` | `sudo fpctid vault mount`；口令项丢了只能重建卷 |
+| 开机在登录窗按指纹没反应 | `sudo tail -30 /var/log/fpc-loginwindow.log` | 没有日志 = 代理没起来 → `sudo launchctl print system/com.fpc.loginwindow`；有 `AX=0` 但一直"仍停在登录窗" = 两条注入通道都被挡，见 `--type` 自检 |
+| 录入 App 点"开始录入"没动静 | `printf 'PING\n' \| nc -U /var/run/fpcd.sock -w 3` | 无应答说明守护进程卡在 pause 状态 → `printf 'ENROLL_ABORT\n' \| nc -U /var/run/fpcd.sock` |
 
 更多见 [`docs/排障.md`](docs/排障.md)。
 
