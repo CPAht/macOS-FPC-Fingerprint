@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -38,8 +39,10 @@
 
 extern char **environ;
 
-#define MAX_TEMPLATES 32      /* 单次认证最多遍历的模板数 */
-#define AUTO_TPL_LIMIT 12     /* 自动学习允许扩到的编号上限（控制耗时） */
+#define MAX_TEMPLATES     64   /* 单次认证最多遍历的模板数（并行匹配，见 match_tpls） */
+#define PER_FINGER_LIMIT   8   /* 单根手指自动学习后的上限（含手动录入的 5 帧） */
+#define GLOBAL_TPL_LIMIT  56   /* 全库上限：再多匹配耗时就压不住了 */
+#define STAGE_DIR "/tmp/.fpc-enroll"   /* 录入会话的暂存帧（root 建、0644 可读） */
 
 static int g_verbose = 0;
 static double g_threshold = FPC_THRESHOLD;
@@ -47,6 +50,17 @@ static const char *g_tpldir = FPC_TPL_DIR;
 static const char *g_capture = FPC_FPCCAP;
 static long g_lockfd = -1;
 static int g_sigfd = -1;
+
+/* 模板属主：只有 root 与这个账户能录入/删除指纹。
+ * 不校验的话，机器上任何本地账户都能给自己录一根手指，然后解锁
+ * 别人的会话并拿到加密卷里的登录密码——那是提权。 */
+static uid_t g_owner_uid = 0;
+
+/* 录入会话状态：ENROLL_BEGIN 之后的连续 RECORD 共用同一份参考帧，
+ * 用来给"这次按的位置跟第一次差多少"打分并提示方向。 */
+static int g_enroll_active = 0;
+static int g_enroll_finger = 0;
+static unsigned char *g_enroll_ref = NULL;
 
 /* ---------------------------------------------- 常驻布防 + 认证令牌
  *
@@ -92,7 +106,6 @@ static void logmsg(const char *fmt, ...)
 
 /* 取一张图到 path，成功返回 0。
  * 常驻会话上线后此函数仅作为手动调试后备，正常路径不再调用。 */
-__attribute__((unused))
 static int capture_to(const char *path, int timeout_s)
 {
     /* 每次取图前记一行，锁屏卡住时能定位到具体阶段 */
@@ -173,42 +186,152 @@ static void ensure_store(void)
         logmsg("加密模板库已挂载：%s", g_tpldir);
 }
 
-/* 与模板库比对，返回最优分数，成功时写 *out_name */
-static double match_against_templates(const unsigned char *img, char *out_name, size_t cap)
+/* ---------------------------------------------- 模板库（多指）
+ *
+ * 命名：f<手指>_<序号>.tpl，手指 1..5 = 左手拇指..小指，6..10 = 右手。
+ * 兼容旧库：tpl_XX.tpl 记为手指 0（"旧模板"），照常参与匹配，
+ * 只是自动学习不会往它里面加，避免归属混乱。
+ */
+static const char *finger_zh(int f)
 {
+    static const char *n[11] = {
+        "旧模板", "左手拇指", "左手食指", "左手中指", "左手无名指", "左手小指",
+        "右手拇指", "右手食指", "右手中指", "右手无名指", "右手小指"
+    };
+    return (f >= 0 && f <= 10) ? n[f] : "未知";
+}
+
+static int tpl_finger(const char *name)
+{
+    int f = 0, k = 0;
+    if (sscanf(name, "f%d_%d.tpl", &f, &k) == 2 && f >= 1 && f <= 10 && k >= 1) return f;
+    if (strncmp(name, "tpl_", 4) == 0 && strstr(name, ".tpl")) return 0;
+    return -1;
+}
+
+typedef struct { char path[640]; int finger; } tplref;
+
+static int collect_tpls(tplref *out, int max)
+{
+    ensure_store();
+    DIR *d = opendir(g_tpldir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && n < max) {
+        size_t L = strlen(e->d_name);
+        if (L < 5 || strcmp(e->d_name + L - 4, ".tpl") != 0) continue;
+        int f = tpl_finger(e->d_name);
+        if (f < 0) continue;
+        snprintf(out[n].path, sizeof out[n].path, "%s/%s", g_tpldir, e->d_name);
+        out[n].finger = f;
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* 64 个模板 × 约 110ms 串行就是 7 秒，没法用。这里按模板并行，
+ * 每线程自己加载一份模板（39KB），用互斥量取任务。 */
+typedef struct {
+    const float *probe;
+    tplref *list;
+    int n, next;
+    double best;
+    int best_i;
+    pthread_mutex_t mu;
+} mjob;
+
+static void *mworker(void *p)
+{
+    mjob *j = p;
+    float *tpl = malloc(sizeof(float) * FPC_W * FPC_H);
+    if (!tpl) return NULL;
+    for (;;) {
+        pthread_mutex_lock(&j->mu);
+        int i = j->next++;
+        pthread_mutex_unlock(&j->mu);
+        if (i >= j->n) break;
+        if (fpc_load_tpl(j->list[i].path, tpl, FPC_W, FPC_H) != 0) continue;
+        fpc_match_t m = fpc_match_wide(tpl, j->probe, FPC_W, FPC_H);
+        logmsg("  %-14s -> %.4f", strrchr(j->list[i].path, '/') + 1, m.score);
+        pthread_mutex_lock(&j->mu);
+        if (m.score > j->best) { j->best = m.score; j->best_i = i; }
+        pthread_mutex_unlock(&j->mu);
+    }
+    free(tpl);
+    return NULL;
+}
+
+static double match_tpls(const unsigned char *img, tplref *list, int n,
+                         char *out_name, size_t cap, int *out_finger)
+{
+    if (n <= 0) return 0;
     float *prb = malloc(sizeof(float) * FPC_W * FPC_H);
     if (!prb) return 0;
     fpc_preprocess(img, prb, FPC_W, FPC_H);
 
-    ensure_store();
-    DIR *d = opendir(g_tpldir);
-    if (!d) { free(prb); return 0; }
+    mjob j;
+    memset(&j, 0, sizeof j);
+    j.probe = prb;
+    j.list = list;
+    j.n = n;
+    j.best_i = -1;
+    pthread_mutex_init(&j.mu, NULL);
 
-    double best = 0;
-    int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && n < MAX_TEMPLATES) {
-        size_t L = strlen(e->d_name);
-        if (L < 5 || strcmp(e->d_name + L - 4, ".tpl") != 0) continue;
-        char path[512];
-        snprintf(path, sizeof path, "%s/%s", g_tpldir, e->d_name);
-        float *tpl = malloc(sizeof(float) * FPC_W * FPC_H);
-        if (!tpl) continue;
-        if (fpc_load_tpl(path, tpl, FPC_W, FPC_H) == 0) {
-            fpc_match_t m = fpc_match_wide(tpl, prb, FPC_W, FPC_H);
-            logmsg("  %s -> %.4f", e->d_name, m.score);
-            if (m.score > best) {
-                best = m.score;
-                if (out_name) snprintf(out_name, cap, "%s", e->d_name);
-            }
-            n++;
-        }
-        free(tpl);
-    }
-    closedir(d);
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    int nt = (int)(nc < 1 ? 1 : (nc > 8 ? 8 : nc));
+    if (nt > n) nt = n;
+    pthread_t th[8];
+    int started = 0;
+    for (int i = 0; i < nt; i++)
+        if (pthread_create(&th[i], NULL, mworker, &j) == 0) started++;
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    pthread_mutex_destroy(&j.mu);
     free(prb);
-    logmsg("模板 %d 个，最优 %.4f", n, best);
+
+    if (j.best_i >= 0) {
+        if (out_name) snprintf(out_name, cap, "%s", strrchr(list[j.best_i].path, '/') + 1);
+        if (out_finger) *out_finger = list[j.best_i].finger;
+    }
+    logmsg("模板 %d 个 / %d 线程，最优 %.4f", n, started, j.best);
+    return j.best;
+}
+
+/* 与整个模板库比对，返回最优分数，成功时写 *out_name / *out_finger */
+static double match_against_templates(const unsigned char *img, char *out_name,
+                                      size_t cap, int *out_finger)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    if (!l) return 0;
+    int n = collect_tpls(l, MAX_TEMPLATES);
+    double best = match_tpls(img, l, n, out_name, cap, out_finger);
+    free(l);
     return best;
+}
+
+static int count_finger(int finger)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    if (!l) return 0;
+    int n = collect_tpls(l, MAX_TEMPLATES), c = 0;
+    for (int i = 0; i < n; i++) if (l[i].finger == finger) c++;
+    free(l);
+    return c;
+}
+
+static int next_tpl_index(int finger)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    if (!l) return 1;
+    int n = collect_tpls(l, MAX_TEMPLATES), mx = 0;
+    for (int i = 0; i < n; i++) {
+        if (l[i].finger != finger) continue;
+        int f = 0, k = 0;
+        if (sscanf(strrchr(l[i].path, '/') + 1, "f%d_%d.tpl", &f, &k) == 2 && k > mx) mx = k;
+    }
+    free(l);
+    return mx + 1;
 }
 
 /* ---------------------------------------------- 自适应学习（在线扩充模板库）
@@ -221,45 +344,38 @@ static double match_against_templates(const unsigned char *img, char *out_name, 
  * 安全边界：只有明显高于阈值的成功帧才入库，冒充者拿不到这个分数；
  * 库存上限 MAX_TEMPLATES，不会无限膨胀。
  */
-static int next_tpl_index(void)
-{
-    ensure_store();
-    DIR *d = opendir(g_tpldir);
-    int mx = 0;
-    if (!d) return 1;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        int idx = 0;
-        if (sscanf(e->d_name, "tpl_%d.tpl", &idx) == 1 && idx > mx) mx = idx;
-    }
-    closedir(d);
-    return mx + 1;
-}
-
-static void auto_learn(const unsigned char *img, double score)
+/* 安全边界：只有明显高于阈值的成功帧才入库，冒充者拿不到这个分数；
+ * 单指上限 PER_FINGER_LIMIT、全库上限 GLOBAL_TPL_LIMIT，不会无限膨胀。 */
+static void auto_learn(const unsigned char *img, double score, int finger)
 {
     if (score < g_threshold + 0.12) return;   /* 置信度不够，不入库 */
     if (score >= 0.85) return;                /* 与现有模板同一姿态，无需重复 */
+    if (finger < 1) return;                   /* 旧模板不扩张，避免归属混乱 */
 
-    int idx = next_tpl_index();
-    if (idx > AUTO_TPL_LIMIT) return;         /* 控制匹配耗时，不无限膨胀 */
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    if (!l) return;
+    int total = collect_tpls(l, MAX_TEMPLATES);
+    free(l);
+    if (total >= GLOBAL_TPL_LIMIT) return;
+    if (count_finger(finger) >= PER_FINGER_LIMIT) return;
 
+    int idx = next_tpl_index(finger);
     float *tpl = malloc(sizeof(float) * FPC_W * FPC_H);
     if (!tpl) return;
     fpc_preprocess(img, tpl, FPC_W, FPC_H);
 
     char path[512];
-    snprintf(path, sizeof path, "%s/tpl_%02d.tpl", g_tpldir, idx);
+    snprintf(path, sizeof path, "%s/f%02d_%02d.tpl", g_tpldir, finger, idx);
     if (fpc_save_tpl(path, tpl, FPC_W, FPC_H) == 0) {
-        logmsg("自适应入库 tpl_%02d.tpl (score %.4f)", idx, score);
+        logmsg("自适应入库 f%02d_%02d.tpl（%s，score %.4f）", finger, idx, finger_zh(finger), score);
         char raw[512];
         /* 存档跟着模板目录走：加密卷方案下是 <mount>/raw，不再是老的系统路径 */
         const char *slash = strrchr(g_tpldir, '/');
         if (slash)
-            snprintf(raw, sizeof raw, "%.*s/raw/auto_%02d.pgm",
-                     (int)(slash - g_tpldir), g_tpldir, idx);
+            snprintf(raw, sizeof raw, "%.*s/raw/auto_f%02d_%02d.pgm",
+                     (int)(slash - g_tpldir), g_tpldir, finger, idx);
         else
-            snprintf(raw, sizeof raw, "/usr/local/etc/fpcprint/raw/auto_%02d.pgm", idx);
+            snprintf(raw, sizeof raw, "/usr/local/etc/fpcprint/raw/auto_f%02d_%02d.pgm", finger, idx);
         FILE *f = fopen(raw, "wb");
         if (f) {
             fprintf(f, "P5\n%d %d\n255\n", FPC_W, FPC_H);
@@ -311,14 +427,15 @@ static void handle_capture(const char *path)
     }
 
     char name[256] = "";
-    double score = match_against_templates(img, name, sizeof name);
+    int finger = 0;
+    double score = match_against_templates(img, name, sizeof name, &finger);
     if (score >= g_threshold) {
         pthread_mutex_lock(&g_token_lock);
         g_token_time = time(NULL);
         g_token_score = score;
         pthread_mutex_unlock(&g_token_lock);
-        logmsg("令牌签发 %.4f（%s，质量 %.3f）", score, name, q);
-        auto_learn(img, score);
+        logmsg("令牌签发 %.4f（%s，%s，质量 %.3f）", score, name, finger_zh(finger), q);
+        auto_learn(img, score, finger);
     } else {
         logmsg("常驻匹配未通过 最优 %.4f（质量 %.3f）", score, q);
     }
@@ -332,7 +449,18 @@ static void *worker_thread(void *arg)
     (void)arg;
     int fail_streak = 0;
     for (;;) {
-        if (access(WORKER_PAUSE, F_OK) == 0) { sleep(1); continue; }
+        if (access(WORKER_PAUSE, F_OK) == 0) {
+            /* 录入会话崩了会把 pause 文件留下，那认证就永远瘫了。
+             * 5 分钟后自动回收（正常录入一次不会超过 2 分钟）。 */
+            struct stat st;
+            if (stat(WORKER_PAUSE, &st) == 0 && time(NULL) - st.st_mtime > 300) {
+                logmsg("pause 文件已过期，自动回收");
+                unlink(WORKER_PAUSE);
+            } else {
+                sleep(1);
+                continue;
+            }
+        }
 
         int fds[2];
         if (pipe(fds) != 0) { sleep(1); continue; }
@@ -457,6 +585,372 @@ static int read_vault_password(char *out, size_t cap)
     return (int)n;
 }
 
+/* ---------------------------------------------- 录入控制（给 GUI 用）
+ *
+ * 为什么走守护进程而不是让 App 直接写模板目录：
+ *   模板在加密卷里，属主 root:wheel 0700。App 是普通用户，够不到。
+ *   让 fpcd（root、且持卷）代写，既能保持权限模型，也不用给卷放权。
+ *
+ * 设备占用：常驻会话一直持有 USB，录入时必须让它让出设备。
+ * ENROLL_BEGIN 建 pause 文件并等常驻会话退出，COMMIT/ABORT 再放开；
+ * 这样连续按 5 次不用反复重启常驻会话。
+ */
+static int capture_exclusive(const char *out, int timeout_s, int hold)
+{
+    int pf = open(WORKER_PAUSE, O_CREAT | O_WRONLY, 0600);
+    if (pf >= 0) close(pf);
+    for (int i = 0; i < 100 && g_worker_pid != 0; i++) usleep(50000);
+    int rc = capture_to(out, timeout_s);
+    if (!hold) unlink(WORKER_PAUSE);
+    return rc;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void stage_clear(void)
+{
+    DIR *d = opendir(STAGE_DIR);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "frame_", 6) != 0) continue;
+        char p[600];
+        snprintf(p, sizeof p, "%s/%s", STAGE_DIR, e->d_name);
+        unlink(p);
+    }
+    closedir(d);
+}
+
+static int stage_count(void)
+{
+    DIR *d = opendir(STAGE_DIR);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (strncmp(e->d_name, "frame_", 6) == 0) n++;
+    closedir(d);
+    return n;
+}
+
+/* RECORD <超时秒数>
+ * 抓一帧、评质量、和本次录入的第一帧比一致度，把方向偏移一起回给 GUI。
+ * 应答：OK <路径> <质量> <对比度> <一致度> <角度> <dx> <dy>
+ *       FAIL no-finger / low-quality <q> <std> / bad-image
+ */
+static void cmd_record(int fd, int timeout_s)
+{
+    mkdir(STAGE_DIR, 0755);
+    chmod(STAGE_DIR, 0755);
+
+    int idx = stage_count() + 1;
+    char path[600];
+    snprintf(path, sizeof path, "%s/frame_%02d.pgm", STAGE_DIR, idx);
+
+    if (capture_exclusive(path, timeout_s, g_enroll_active) != 0) {
+        dprintf(fd, "FAIL no-finger\n");
+        return;
+    }
+    if (g_enroll_active) utimes(WORKER_PAUSE, NULL);   /* 刷新暂停计时，避免中途被回收 */
+
+    unsigned char *img = malloc((size_t)FPC_W * FPC_H);
+    if (!img || fpc_read_pgm(path, img, FPC_W, FPC_H) != 0) {
+        free(img);
+        unlink(path);
+        dprintf(fd, "FAIL bad-image\n");
+        return;
+    }
+
+    double sd = 0;
+    double q = fpc_quality(img, FPC_W, FPC_H, &sd);
+    if (q < 0.40) {
+        free(img);
+        unlink(path);
+        dprintf(fd, "FAIL low-quality %.3f %.1f\n", q, sd);
+        return;
+    }
+
+    double cons = 0, rot = 0;
+    int dx = 0, dy = 0;
+    int fresh = 0;              /* 本帧刚被立为基准帧，不能拿它和自己比 */
+    if (g_enroll_ref) {
+        float *a = malloc(sizeof(float) * FPC_W * FPC_H);
+        float *b = malloc(sizeof(float) * FPC_W * FPC_H);
+        if (a && b) {
+            fpc_preprocess(g_enroll_ref, a, FPC_W, FPC_H);
+            fpc_preprocess(img, b, FPC_W, FPC_H);
+            fpc_match_t m = fpc_match_wide(a, b, FPC_W, FPC_H);
+            cons = m.score; rot = m.rot; dx = m.dx; dy = m.dy;
+        }
+        free(a); free(b);
+    } else {
+        g_enroll_ref = malloc((size_t)FPC_W * FPC_H);
+        if (g_enroll_ref) {
+            memcpy(g_enroll_ref, img, (size_t)FPC_W * FPC_H);
+            fresh = 1;
+        }
+    }
+
+    /* 和第一帧差太远 = 换位置/换角度了。这帧不能进库，否则模板互相打架，
+     * 直接把方向信息回给界面，让用户往对应方向挪。
+     * fresh 帧是基准帧本身，cons 无意义，必须放行。 */
+    if (!fresh && g_enroll_ref && cons < 0.42) {
+        unlink(path);
+        dprintf(fd, "FAIL weak %.3f %.4f %+.1f %d %d\n", q, cons, rot, dx, dy);
+        free(img);
+        return;
+    }
+
+    chmod(path, 0644);
+    dprintf(fd, "OK %s %.3f %.1f %.4f %+.1f %d %d\n", path, q, sd, cons, rot, dx, dy);
+    free(img);
+}
+
+/* SAMPLE <超时> —— 抓一张只用于验证的图，不进入录入队列 */
+static void cmd_sample(int fd, int timeout_s)
+{
+    mkdir(STAGE_DIR, 0755);
+    chmod(STAGE_DIR, 0755);
+    char path[600];
+    snprintf(path, sizeof path, "%s/sample.pgm", STAGE_DIR);
+    unlink(path);
+    if (capture_exclusive(path, timeout_s, 0) != 0) {
+        dprintf(fd, "FAIL no-finger\n");
+        return;
+    }
+    unsigned char *img = malloc((size_t)FPC_W * FPC_H);
+    double sd = 0, q = 0;
+    if (img && fpc_read_pgm(path, img, FPC_W, FPC_H) == 0)
+        q = fpc_quality(img, FPC_W, FPC_H, &sd);
+    free(img);
+    chmod(path, 0644);
+    dprintf(fd, "OK %s %.3f %.1f\n", path, q, sd);
+}
+
+/* ENROLL_COMMIT <手指> —— 把暂存帧转成模板写进加密卷 */
+static void cmd_commit(int fd, int finger)
+{
+    ensure_store();
+
+    char *names[64];
+    int n = 0;
+    DIR *d = opendir(STAGE_DIR);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && n < 64) {
+            if (strncmp(e->d_name, "frame_", 6) != 0) continue;
+            names[n++] = strdup(e->d_name);
+        }
+        closedir(d);
+    }
+    qsort(names, n, sizeof names[0], cmp_names);
+
+    int saved = 0;
+    int idx = next_tpl_index(finger);
+    for (int i = 0; i < n; i++) {
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", STAGE_DIR, names[i]);
+        unsigned char *img = malloc((size_t)FPC_W * FPC_H);
+        if (img && fpc_read_pgm(p, img, FPC_W, FPC_H) == 0) {
+            double sd = 0;
+            double q = fpc_quality(img, FPC_W, FPC_H, &sd);
+            if (q >= 0.40) {
+                float *tpl = malloc(sizeof(float) * FPC_W * FPC_H);
+                if (tpl) {
+                    fpc_preprocess(img, tpl, FPC_W, FPC_H);
+                    char out[700];
+                    snprintf(out, sizeof out, "%s/f%02d_%02d.tpl", g_tpldir, finger, idx);
+                    if (fpc_save_tpl(out, tpl, FPC_W, FPC_H) == 0) {
+                        logmsg("录入入库 %s（%s，质量 %.3f）", out, finger_zh(finger), q);
+                        idx++;
+                        saved++;
+                    }
+                    free(tpl);
+                }
+            }
+        }
+        free(img);
+        unlink(p);
+        free(names[i]);
+    }
+
+    free(g_enroll_ref);
+    g_enroll_ref = NULL;
+    g_enroll_active = 0;
+    unlink(WORKER_PAUSE);
+
+    if (saved > 0) dprintf(fd, "OK %d %d\n", saved, count_finger(finger));
+    else           dprintf(fd, "FAIL nothing\n");
+}
+
+static void cmd_abort(int fd)
+{
+    stage_clear();
+    free(g_enroll_ref);
+    g_enroll_ref = NULL;
+    g_enroll_active = 0;
+    unlink(WORKER_PAUSE);
+    dprintf(fd, "OK\n");
+}
+
+/* TPL_LIST -> OK 0:12 7:5 8:5 */
+static void cmd_list(int fd)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    int n = l ? collect_tpls(l, MAX_TEMPLATES) : 0;
+    int cnt[11] = {0};
+    for (int i = 0; i < n; i++)
+        if (l[i].finger >= 0 && l[i].finger <= 10) cnt[l[i].finger]++;
+
+    char buf[512];
+    int off = snprintf(buf, sizeof buf, "OK");
+    for (int f = 0; f <= 10; f++)
+        if (cnt[f]) off += snprintf(buf + off, sizeof buf - off, " %d:%d", f, cnt[f]);
+    snprintf(buf + off, sizeof buf - off, "\n");
+    dprintf(fd, "%s", buf);
+    free(l);
+}
+
+/* TPL_DEL <手指> —— 0 表示旧模板 */
+static void cmd_del(int fd, int finger)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    int n = l ? collect_tpls(l, MAX_TEMPLATES) : 0, gone = 0;
+    for (int i = 0; i < n; i++) {
+        if (l[i].finger != finger) continue;
+        if (unlink(l[i].path) == 0) gone++;
+    }
+    free(l);
+    logmsg("删除 %s 的 %d 个模板", finger_zh(finger), gone);
+    dprintf(fd, "OK %d\n", gone);
+}
+
+/* TPL_MIGRATE <手指> —— 把旧的 tpl_XX.tpl 归到某根手指名下 */
+static void cmd_migrate(int fd, int finger)
+{
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    int n = l ? collect_tpls(l, MAX_TEMPLATES) : 0, moved = 0;
+    int idx = next_tpl_index(finger);
+    for (int i = 0; i < n; i++) {
+        if (l[i].finger != 0) continue;
+        char out[700];
+        snprintf(out, sizeof out, "%s/f%02d_%02d.tpl", g_tpldir, finger, idx);
+        if (rename(l[i].path, out) == 0) { idx++; moved++; }
+    }
+    free(l);
+    logmsg("迁移 %d 个旧模板到 %s", moved, finger_zh(finger));
+    dprintf(fd, "OK %d\n", moved);
+}
+
+/* VERIFY <路径> <手指> —— 拿刚抓的一帧和某根手指的模板比 */
+static void cmd_verify(int fd, const char *path, int finger)
+{
+    unsigned char *img = malloc((size_t)FPC_W * FPC_H);
+    if (!img || fpc_read_pgm(path, img, FPC_W, FPC_H) != 0) {
+        free(img);
+        dprintf(fd, "FAIL bad-image\n");
+        return;
+    }
+    tplref *l = malloc(sizeof(tplref) * MAX_TEMPLATES);
+    int n = l ? collect_tpls(l, MAX_TEMPLATES) : 0, kept = 0;
+    for (int i = 0; i < n; i++)
+        if (finger <= 0 || l[i].finger == finger) l[kept++] = l[i];
+
+    char name[256] = "";
+    int got = -1;
+    double best = match_tpls(img, l, kept, name, sizeof name, &got);
+    free(l);
+    free(img);
+
+    if (kept == 0) { dprintf(fd, "FAIL no-template\n"); return; }
+    dprintf(fd, "OK %.4f %s %d\n", best, name[0] ? name : "-", got);
+}
+
+/* 控制类命令统一入口。返回 1 表示已处理。 */
+static int cmd_control(int fd, const char *line, uid_t uid)
+{
+    int owner_ok = (uid == 0) || (g_owner_uid && uid == g_owner_uid);
+
+    if (strcmp(line, "TPL_LIST") == 0) { cmd_list(fd); return 1; }
+    if (strcmp(line, "ENROLL_ABORT") == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        cmd_abort(fd);
+        return 1;
+    }
+
+    if (strncmp(line, "SAMPLE", 6) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        int t = 20;
+        const char *sp = strchr(line, ' ');
+        if (sp) { int v = atoi(sp + 1); if (v >= 3 && v <= 60) t = v; }
+        cmd_sample(fd, t);
+        return 1;
+    }
+
+    if (strncmp(line, "RECORD", 6) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        int t = 20;
+        const char *sp = strchr(line, ' ');
+        if (sp) { int v = atoi(sp + 1); if (v >= 3 && v <= 60) t = v; }
+        cmd_record(fd, t);
+        return 1;
+    }
+
+    if (strncmp(line, "ENROLL_BEGIN", 12) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        int f = atoi(line + 12);
+        if (f < 1 || f > 10) { dprintf(fd, "FAIL bad-finger\n"); return 1; }
+        stage_clear();
+        free(g_enroll_ref);
+        g_enroll_ref = NULL;
+        g_enroll_active = 1;
+        g_enroll_finger = f;
+        /* 先让常驻会话让出设备，后面的 RECORD 就不用反复暂停 */
+        int pf = open(WORKER_PAUSE, O_CREAT | O_WRONLY, 0600);
+        if (pf >= 0) close(pf);
+        for (int i = 0; i < 100 && g_worker_pid != 0; i++) usleep(50000);
+        logmsg("录入会话开始：%s", finger_zh(f));
+        dprintf(fd, "OK\n");
+        return 1;
+    }
+
+    if (strncmp(line, "ENROLL_COMMIT", 13) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        int f = atoi(line + 13);
+        if (f < 1 || f > 10) { dprintf(fd, "FAIL bad-finger\n"); return 1; }
+        cmd_commit(fd, f);
+        return 1;
+    }
+
+    if (strncmp(line, "TPL_DEL", 7) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        cmd_del(fd, atoi(line + 7));
+        return 1;
+    }
+
+    if (strncmp(line, "TPL_MIGRATE", 11) == 0) {
+        if (!owner_ok) { dprintf(fd, "FAIL not-permitted\n"); return 1; }
+        int f = atoi(line + 11);
+        if (f < 1 || f > 10) { dprintf(fd, "FAIL bad-finger\n"); return 1; }
+        cmd_migrate(fd, f);
+        return 1;
+    }
+
+    if (strncmp(line, "VERIFY", 6) == 0) {
+        char path[600] = "";
+        int f = 0;
+        if (sscanf(line + 6, " %599s %d", path, &f) == 2 &&
+            strncmp(path, STAGE_DIR "/", sizeof(STAGE_DIR)) == 0) cmd_verify(fd, path, f);
+        else dprintf(fd, "FAIL bad-request\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 static void handle(int fd)
 {
     uid_t uid = 0; gid_t gid = 0;
@@ -487,6 +981,9 @@ static void handle(int fd)
         close(fd);
         return;
     }
+
+    /* 录入 / 模板管理（只有 root 与模板属主可用） */
+    if (cmd_control(fd, line, uid)) { close(fd); return; }
 
     /* AUTH <等待秒数> [回看秒数]
      *   等待秒数 0 表示"只查现成令牌、立刻返回"，用于 sudo 的零打扰快速命中；
@@ -564,6 +1061,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) g_threshold = atof(argv[++i]);
         else if (!strcmp(argv[i], "-d") && i + 1 < argc) g_tpldir = argv[++i];
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) g_capture = argv[++i];
+        else if (!strcmp(argv[i], "-o") && i + 1 < argc) g_owner_uid = (uid_t)atoi(argv[++i]);
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -606,7 +1104,7 @@ int main(int argc, char **argv)
 
     g_verbose = 1;
     ensure_store();
-    logmsg("fpcd 已启动 pid=%d sock=%s 阈值=%.2f 模板=%s", (int)getpid(), sockpath, g_threshold, g_tpldir);
+    logmsg("fpcd 已启动 pid=%d sock=%s 阈值=%.2f 模板=%s 属主=%d", (int)getpid(), sockpath, g_threshold, g_tpldir, (int)g_owner_uid);
 
     /* 常驻布防：锁屏后传感器只有"锁屏前已布防"的会话能收到手指事件 */
     pthread_t wt;

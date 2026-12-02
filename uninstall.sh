@@ -38,6 +38,10 @@ if [ -n "$OWNER" ]; then
     sleep 1
     pkill -KILL -f "/Applications/FpcUnlock.app/Contents/MacOS/FpcUnlock" 2>/dev/null || true
     /bin/rm -rf "/Applications/FpcUnlock.app"
+    /bin/launchctl bootout system/com.fpc.loginwindow 2>/dev/null || true
+    /bin/rm -f /Library/LaunchDaemons/com.fpc.loginwindow.plist
+    /bin/rm -rf "/Applications/FpcEnroll.app"
+    /bin/rm -f /usr/local/libexec/fpc/FpcUnlock
     /bin/rm -f "$HOME_/Library/LaunchAgents/com.fpc.unlock.plist"
     say "   ok"
 fi

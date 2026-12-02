@@ -84,7 +84,15 @@ cmd_status() {
     if vault_mounted; then
         c_ok "已挂载：$MNT"
         local n=$(ls -1 "$TPL"/*.tpl 2>/dev/null | wc -l | tr -d ' ')
-        [ "$n" -gt 0 ] && c_ok "模板 $n 个" || c_bad "模板为空（先跑 sudo fpctid enroll）"
+        [ "$n" -gt 0 ] && c_ok "模板 $n 个" || c_bad "模板为空（跑 fpctid ui 录入）"
+        local list=$(printf 'TPL_LIST\n' | nc -U /var/run/fpcd.sock 2>/dev/null | head -1)
+        case "$list" in
+            OK*)
+                local kv
+                for kv in ${list#OK }; do
+                    printf "    %-12s %s 个\n" "$(finger_name "${kv%%:*}")" "${kv##*:}"
+                done ;;
+        esac
         [ -f "$MNT/password.txt" ] && c_ok "登录密码已在卷内" || c_warn "卷内没有 password.txt（锁屏无法代填）"
     else
         c_bad "未挂载（守护进程启动时会自动挂）"
@@ -151,6 +159,59 @@ cmd_enroll() {
     echo "模板已进入加密卷：$(ls -1 "$TPL"/*.tpl 2>/dev/null | wc -l | tr -d ' ') 个"
 }
 
+finger_name() {
+    case "$1" in
+        0)  echo "旧模板" ;;
+        1)  echo "左手拇指" ;;   2)  echo "左手食指" ;;
+        3)  echo "左手中指" ;;   4)  echo "左手无名指" ;;
+        5)  echo "左手小指" ;;   6)  echo "右手拇指" ;;
+        7)  echo "右手食指" ;;   8)  echo "右手中指" ;;
+        9)  echo "右手无名指" ;; 10) echo "右手小指" ;;
+        *)  echo "未知" ;;
+    esac
+}
+
+# 按手指列出已录入的模板数（问守护进程要，避免直接读加密卷）
+cmd_fingers() {
+    local list kv total=0
+    list=$(printf 'TPL_LIST\n' | nc -U /var/run/fpcd.sock 2>/dev/null | head -1)
+    case "$list" in
+        OK*) : ;;
+        *) echo "守护进程不可用（sudo launchctl kickstart -k system/com.fpc.fpcd）"; exit 1 ;;
+    esac
+    echo "== 已录入的手指 =="
+    for kv in ${list#OK }; do
+        local f=${kv%%:*} n=${kv##*:}
+        total=$((total + n))
+        if [ "$f" = "0" ]; then
+            printf "  %-12s %d 个（旧版未分指，可迁移）\n" "$(finger_name 0)" "$n"
+            continue
+        fi
+        local mark=""
+        [ "$n" -ge 8 ] && mark="  ← 已满"
+        printf "  %-12s %d / 8 个模板%s\n" "$(finger_name "$f")" "$n" "$mark"
+    done
+    echo "  合计 ${total} 个（全库上限 56，单指上限 8）"
+    if [ "$total" -eq 0 ]; then
+        echo
+        echo "  一根手指都还没录。运行 fpctid ui 打开图形界面录入。"
+    fi
+}
+
+# 打开图形录入程序
+cmd_ui() {
+    local app=""
+    for c in "$HOME/Applications/FpcEnroll.app" /Applications/FpcEnroll.app; do
+        [ -d "$c" ] && { app="$c"; break; }
+    done
+    if [ -z "$app" ]; then
+        echo "找不到 FpcEnroll.app，请先运行 sudo ./install.sh" >&2
+        exit 1
+    fi
+    open "$app"
+    echo "已打开：$app"
+}
+
 cmd_verify() {
     need_root verify "$@"
     vault_mounted || { [ -n "$VAULT_SH" ] && bash "$VAULT_SH" mount >/dev/null; } || exit 1
@@ -202,6 +263,8 @@ case "${1:-status}" in
     passwd)  cmd_passwd ;;
     enroll)  shift; cmd_enroll "$@" ;;
     verify)  cmd_verify ;;
+    fingers) cmd_fingers ;;
+    ui)      cmd_ui ;;
     test)    cmd_test ;;
     install) cmd_install ;;
     version) echo "fpctid 2.0" ;;
@@ -214,7 +277,9 @@ case "${1:-status}" in
   vault [status|mount|unmount]
                     查看或手动管理加密模板库
   passwd            把登录密码写入加密卷（锁屏代填用）
-  enroll [次数]     引导式录入指纹（默认 5 次）
+  ui                打开图形录入程序（多指、实时预览、方向提示）
+  fingers           按手指列出已录入的模板数
+  enroll [次数]     命令行引导式录入（图形界面的后备方案）
   verify            采集一次并与库内模板比对
   install           安装本命令与卷管理脚本
   version           版本

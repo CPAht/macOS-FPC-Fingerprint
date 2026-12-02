@@ -96,6 +96,28 @@ if [ -f "$HERE/enroll.sh" ]; then
     /bin/cp -f "$HERE/enroll.sh" /usr/local/libexec/fpc/enroll.sh
     /bin/chmod 755 /usr/local/libexec/fpc/enroll.sh
 fi
+# 图形录入程序：装到用户自己的 ~/Applications。
+# 不装 /Applications 的原因：macOS 13+ 的「App 管理」保护会拦住非授权进程
+# 更新已存在的 App 包，以后每次升级都得让用户手动删一遍，不现实。
+OWNER_HOME=$(/usr/bin/dscl . -read "/Users/$OWNER" NFSHomeDirectory 2>/dev/null \
+             | /usr/bin/awk '{print $2}')
+[ -n "${OWNER_HOME:-}" ] || OWNER_HOME="/Users/$OWNER"
+if [ -d "$SRC/FpcEnroll.app" ]; then
+    /bin/mkdir -p "$OWNER_HOME/Applications"
+    /bin/rm -rf "$OWNER_HOME/Applications/FpcEnroll.app"
+    /usr/bin/ditto "$SRC/FpcEnroll.app" "$OWNER_HOME/Applications/FpcEnroll.app"
+    /usr/sbin/chown -R "$OWNER":"$GROUP" "$OWNER_HOME/Applications/FpcEnroll.app"
+    echo "   录入程序: $OWNER_HOME/Applications/FpcEnroll.app"
+fi
+
+# 登录窗代理用的二进制：单独放一份 root 专属副本。
+# 不直接跑 /Applications 里的包——那是用户可写的，root 执行它有被替换的风险。
+if [ -x "$SRC/FpcUnlock.app/Contents/MacOS/FpcUnlock" ]; then
+    /usr/bin/install -d -m 755 -o root -g wheel /usr/local/libexec/fpc
+    /usr/bin/install -m 755 -o root -g wheel \
+        "$SRC/FpcUnlock.app/Contents/MacOS/FpcUnlock" /usr/local/libexec/fpc/FpcUnlock
+    echo "   登录窗代理: /usr/local/libexec/fpc/FpcUnlock"
+fi
 echo "   ok"
 
 echo "== 2. 目录与属主 =="
@@ -123,7 +145,10 @@ if [ -z "$TPL_DIR" ] && [ -f /Library/LaunchDaemons/com.fpc.fpcd.plist ]; then
     fi
 fi
 
-PROG_ARGS="        <string>/usr/local/sbin/fpcd</string>"
+OWNER_UID=$(/usr/bin/id -u "$OWNER" 2>/dev/null || echo 0)
+PROG_ARGS="        <string>/usr/local/sbin/fpcd</string>
+        <string>-o</string>
+        <string>${OWNER_UID}</string>"
 if [ -n "$TPL_DIR" ]; then
     PROG_ARGS="$PROG_ARGS
         <string>-d</string>
@@ -132,6 +157,7 @@ if [ -n "$TPL_DIR" ]; then
 else
     echo "   模板目录: 默认"
 fi
+echo "   录入权限: root 与 ${OWNER}（uid ${OWNER_UID}）"
 
 cat > /Library/LaunchDaemons/com.fpc.fpcd.plist <<EOS
 <?xml version="1.0" encoding="UTF-8"?>

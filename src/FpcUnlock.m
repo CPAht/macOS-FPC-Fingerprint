@@ -17,6 +17,7 @@
 #import <OpenDirectory/OpenDirectory.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <libproc.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
@@ -38,6 +39,11 @@ static void flog(NSString *fmt, ...)
     NSDateFormatter *df = [NSDateFormatter new];
     df.dateFormat = @"HH:mm:ss";
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+
+    /* 同时往 stderr 写一份：登录窗代理由 launchd 托管，
+     * stderr 会被收进 /var/log/fpc-loginwindow.log，重启后不必去 /var/root 翻。 */
+    fputs(line.UTF8String, stderr);
+    fflush(stderr);
 
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/FpcUnlock.log"];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -278,10 +284,9 @@ static int fpcAuth(int timeout_s, NSString **reply, NSString **passwordOut)
 
 /* ---------------- 键入密码 ---------------- */
 
-static BOOL typePassword(NSString *pw, CGEventTapLocation tap)
+static BOOL typePasswordRaw(NSString *pw, CGEventTapLocation tap)
 {
     if (pw.length < 1 || pw.length > 256) return NO;
-    if (!AXIsProcessTrusted()) { flog(@"无辅助功能权限，无法输入"); return NO; }
 
     UniChar text[256] = {0};
     [pw getCharacters:text range:NSMakeRange(0, pw.length)];
@@ -308,6 +313,12 @@ static BOOL typePassword(NSString *pw, CGEventTapLocation tap)
     usleep(120000);
     postKeyCode(tap, 0x24, 0);      /* Return */
     return YES;
+}
+
+static BOOL typePassword(NSString *pw, CGEventTapLocation tap)
+{
+    if (!AXIsProcessTrusted()) { flog(@"无辅助功能权限，无法输入"); return NO; }
+    return typePasswordRaw(pw, tap);
 }
 
 /* 等解锁，最多 seconds 秒 */
@@ -800,6 +811,167 @@ static Controller *gController;
 
 @end
 
+/* ---------------- 登录窗代理（开机第一次解锁） ----------------
+ *
+ * 前提：这台机器没开 FileVault。开了 FileVault 的话，开机第一步是 EFI 里的
+ * 解密阶段，那时候没有 macOS、没有用户态进程、没有 PAM，任何用户态方案
+ * （包括这个）都不可能插进去，只能刷指纹固件或在 EFI 里重写驱动。
+ *
+ * 没开 FileVault 时，开机后就是普通 loginwindow —— 用户态进程。它和锁屏
+ * 用的是同一套密码框，所以"按手指→取密码→注入"这条路成立。区别只在
+ * 身份：登录窗没有用户会话，LaunchAgent 起不来，必须以 LaunchDaemon(root)
+ * 常驻，并用 CGEventPostToPid 直接投递给 loginwindow（root 在系统会话里，
+ * 用 kCGHIDEventTap 可能投到自己那个没有显示的会话里去）。
+ */
+static pid_t findLoginWindow(void)
+{
+    int n = proc_listallpids(NULL, 0);
+    if (n > 0) {
+        pid_t *pids = calloc((size_t)n + 32, sizeof(pid_t));
+        if (pids) {
+            n = proc_listallpids(pids, (int)(((size_t)n + 32) * sizeof(pid_t)));
+            char path[PROC_PIDPATHINFO_MAXSIZE];
+            for (int i = 0; i < n; i++) {
+                if (proc_pidpath(pids[i], path, sizeof path) <= 0) continue;
+                if (strstr(path, "loginwindow.app/Contents/MacOS/loginwindow")) {
+                    pid_t p = pids[i];
+                    free(pids);
+                    return p;
+                }
+            }
+            free(pids);
+        }
+    }
+    return loginWindowPid();
+}
+
+/* /dev/console 属主是 root = 还没人登录；再排除锁屏（锁屏由用户会话里的
+ * LaunchAgent 负责，两边不能抢同一个指纹令牌）。 */
+static BOOL atLoginWindow(void)
+{
+    struct stat st;
+    if (stat("/dev/console", &st) != 0) return NO;
+    if (st.st_uid != 0) return NO;
+    if (screenLocked()) return NO;
+    return YES;
+}
+
+/* 投递一个按键序列到目标进程。
+ * mode 0 = CGEventPostToPid（精准，但要求辅助功能授权）
+ * mode 1 = CGEventPost 到 HID tap（登录窗阶段桌面上只有 loginwindow 有焦点，
+ *          落到它身上是安全的；root 拿不到 AX 时这条路还能走）
+ */
+static void postKey(pid_t pid, CGKeyCode code, BOOL down, int mode)
+{
+    CGEventRef e = CGEventCreateKeyboardEvent(NULL, code, down);
+    if (!e) return;
+    if (mode == 0) CGEventPostToPid(pid, e);
+    else           CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+static BOOL typeToPidEx(pid_t pid, NSString *pw, int mode)
+{
+    if (pw.length < 1 || pw.length > 256) return NO;
+
+    UniChar text[256] = {0};
+    [pw getCharacters:text range:NSMakeRange(0, pw.length)];
+
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+    CGEventRef up   = CGEventCreateKeyboardEvent(NULL, 0, false);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        memset(text, 0, sizeof text);
+        return NO;
+    }
+    CGEventKeyboardSetUnicodeString(down, (UniCharCount)pw.length, text);
+    CGEventKeyboardSetUnicodeString(up,   (UniCharCount)pw.length, text);
+    if (mode == 0) {
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
+    } else {
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+    CFRelease(down);
+    CFRelease(up);
+    memset(text, 0, sizeof text);
+
+    usleep(150000);
+    postKey(pid, 0x24, true,  mode);        /* Return */
+    postKey(pid, 0x24, false, mode);
+    return YES;
+}
+
+static BOOL typeToPid(pid_t pid, NSString *pw)
+{
+    if (pid <= 0) return NO;
+    return typeToPidEx(pid, pw, 0);
+}
+
+/* Cmd+A 全选 + Delete 清空密码框，避免两次尝试把密码叠成两遍 */
+static void blankFieldForPid(pid_t pid, int mode)
+{
+    CGEventRef a = CGEventCreateKeyboardEvent(NULL, 0x00, true);   /* 'a' */
+    CGEventSetFlags(a, kCGEventFlagMaskCommand);
+    CGEventRef b = CGEventCreateKeyboardEvent(NULL, 0x00, false);
+    CGEventSetFlags(b, kCGEventFlagMaskCommand);
+    if (mode == 0) { CGEventPostToPid(pid, a); CGEventPostToPid(pid, b); }
+    else           { CGEventPost(kCGHIDEventTap, a); CGEventPost(kCGHIDEventTap, b); }
+    CFRelease(a); CFRelease(b);
+
+    usleep(120000);
+    postKey(pid, 0x33, true,  mode);        /* Delete */
+    postKey(pid, 0x33, false, mode);
+    usleep(120000);
+}
+
+static void loginWindowMode(void)
+{
+    flog(@"登录窗代理启动 uid=%d AX=%d（AX=0 时注入可能被系统丢弃，属正常）",
+         (int)getuid(), (int)AXIsProcessTrusted());
+
+    int fails = 0;
+    for (;;) {
+        if (!atLoginWindow()) { fails = 0; sleep(2); continue; }
+        if (fails >= 3) { sleep(10); continue; }   /* 连续注入失败就别反复试 */
+
+        NSString *reply = nil, *pw = nil;
+        int rc = fpcAuth(30, &reply, &pw);
+        if (rc != 0 || pw.length == 0) { sleep(1); continue; }
+
+        pid_t lw = findLoginWindow();
+        flog(@"登录窗指纹通过（%@），loginwindow pid=%d", reply, (int)lw);
+        wakeDisplay();
+
+        /* 第一轮：投给 loginwindow 自己（最精准）。
+         * 若 3 秒后还停在登录窗，说明事件被 TCC 丢了，清空密码框改走 HID。 */
+        BOOL entered = NO;
+        for (int round = 0; round < 2 && !entered; round++) {
+            if (round == 1) {
+                if (lw > 0) blankFieldForPid(lw, 0);
+                flog(@"第一轮注入无效，改走 HID 通道重试");
+            }
+            BOOL ok = typeToPidEx(lw, pw, round);
+            if (!ok) break;
+
+            for (int i = 0; i < 15; i++) {          /* 每轮最多等 3 秒 */
+                if (!atLoginWindow()) { entered = YES; break; }
+                usleep(200000);
+            }
+        }
+        if (entered) {
+            flog(@"登录窗解锁成功");
+            fails = 0;
+        } else {
+            flog(@"注入后仍停在登录窗（密码错 / 焦点不在密码框 / 被 TCC 丢弃）");
+            fails++;
+        }
+        sleep(1);
+    }
+}
+
 /* 自检模式：FpcUnlock --type 文本 —— 3 秒后把文本打进当前前台窗口 */
 static void typeMode(NSString *text)
 {
@@ -815,6 +987,10 @@ static void typeMode(NSString *text)
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
+        if (argc >= 2 && strcmp(argv[1], "--loginwindow") == 0) {
+            loginWindowMode();
+            return 0;
+        }
         if (argc >= 3 && strcmp(argv[1], "--type") == 0) {
             typeMode([NSString stringWithUTF8String:argv[2]]);
             return 0;

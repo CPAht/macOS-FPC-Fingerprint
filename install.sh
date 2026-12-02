@@ -186,8 +186,44 @@ fi
 # ---------------------------------------------------------------- 7. 解锁代理
 step "7/7 锁屏 / 系统认证框代理"
 if [ "$DO_UNLOCK" -eq 1 ]; then
+    # macOS 13+ 的 App 管理保护可能拦住对已存在 App 包的替换；失败不算致命，
+    # 后面照样把开机代理装上（它用的是 /usr/local/libexec 下的副本）。
     FPC_UID="$OWNER_UID" FPC_USER="$OWNER" FPC_USER_HOME="$OWNER_HOME" \
-        /bin/sh "$HERE/build-unlock.sh"
+        /bin/sh "$HERE/build-unlock.sh" \
+        || warn "锁屏代理更新未完成（App 包被系统保护），不影响 sudo 与开机代理"
+
+    # 开机第一次解锁：登录窗没有用户会话，LaunchAgent 起不来，只能上
+    # LaunchDaemon。仅在没有开 FileVault 的机器上有效（开了就是 EFI 阶段，
+    # 用户态根本不存在）。二进制用 /usr/local/libexec 下的 root 副本，
+    # 避免把用户可写的 App 包交给 root 执行。
+    UAPP=/usr/local/libexec/fpc/FpcUnlock
+    if [ -x "$UAPP" ]; then
+        say "  开机登录窗代理：安装 /Library/LaunchDaemons/com.fpc.loginwindow.plist"
+        /bin/cat > /Library/LaunchDaemons/com.fpc.loginwindow.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.fpc.loginwindow</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/fpc/FpcUnlock</string>
+        <string>--loginwindow</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>StandardErrorPath</key><string>/var/log/fpc-loginwindow.log</string>
+    <key>StandardOutPath</key><string>/var/log/fpc-loginwindow.log</string>
+</dict>
+</plist>
+PLIST
+        /usr/sbin/chown root:wheel /Library/LaunchDaemons/com.fpc.loginwindow.plist
+        /bin/chmod 644 /Library/LaunchDaemons/com.fpc.loginwindow.plist
+        /bin/launchctl bootout system/com.fpc.loginwindow 2>/dev/null || true
+        /bin/launchctl bootstrap system /Library/LaunchDaemons/com.fpc.loginwindow.plist 2>/dev/null \
+            || warn "登录窗代理未能启动（可稍后 launchctl bootstrap 重试）"
+    fi
 else
     say "  已按 --no-unlock 跳过（sudo 指纹仍可用）"
 fi
