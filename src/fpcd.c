@@ -11,6 +11,7 @@
 #include "fpcproto.h"
 #include "fpcimg.h"
 #include "fpcsys.h"
+#include "fpcmon.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +92,7 @@ static void siglog(int sig)
     _exit(128 + sig);
 }
 
-static void logmsg(const char *fmt, ...)
+void logmsg(const char *fmt, ...)
 {
     if (!g_verbose) return;
     va_list ap;
@@ -1110,6 +1111,9 @@ int main(int argc, char **argv)
     g_verbose = 1;
     ensure_store();
     logmsg("fpcd 已启动 pid=%d sock=%s 阈值=%.2f 模板=%s 属主=%d", (int)getpid(), sockpath, g_threshold, g_tpldir, (int)g_owner_uid);
+
+    /* 状态栏要的 CPU/GPU/温度/功耗：放在守护进程里采样，GUI 零密码 */
+    mon_start(g_owner_uid);
 
     /* 常驻布防：锁屏后传感器只有"锁屏前已布防"的会话能收到手指事件 */
     pthread_t wt;

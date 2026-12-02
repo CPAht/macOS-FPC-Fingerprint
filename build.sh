@@ -21,7 +21,8 @@ $CC $CFLAGS -o "$OUT/fpcauth" "$SRC/fpcauth.c"
 echo "   ok"
 
 echo "== 守护进程 =="
-$CC $CFLAGS -o "$OUT/fpcd" "$SRC/fpcd.c" "$SRC/fpcsys.c" "$SRC/fpcimg.c" -lm
+$CC $CFLAGS -o "$OUT/fpcd" "$SRC/fpcd.c" "$SRC/fpcsys.c" "$SRC/fpcmon.c" "$SRC/fpcacpi.c" \
+    "$SRC/fpcimg.c" -lm -framework IOKit -framework CoreFoundation
 echo "   ok"
 
 echo "== PAM 模块 =="

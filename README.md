@@ -470,3 +470,71 @@ Stats 是 GPL-2.0，MacSense 是 MIT 但依赖 SwiftUI + 私有传感器接口�
 
 图标由 `src/mkicon.m` 用 CoreGraphics 现画（深色底 + Touch ID 符号 + 橙色主题色），
 构建时生成 `AppIcon.icns` 并写进 bundle，所以不会再出现白图标。
+
+---
+
+## 十四、v2.1：Mac 管家式控制台 + 设备树体检（2026-12-02）
+
+### 14.1 界面重做
+
+左侧分组导航（概览 / 系统 / 工具）+ 右侧卡片墙，浅紫底 + 白卡片 + 状态胶囊，
+和参考截图的 Mac 管家样式一致。八个页面：
+
+| 页 | 内容 |
+|---|---|
+| 总览 | 欢迎卡 + CPU/GPU/内存/磁盘四个指标卡 + 四个快捷入口 + 状态胶囊墙 |
+| 实时监控 | 四个指标卡 + CPU 走势图 + 网络流量图 + 硬件/传感器明细 |
+| 驱动自检 | kext 加载统计 + 16 项子系统体检 + 全部已加载 kext 两列表 |
+| ACPI 体检 | OpenCore 配置摘要 + SSDT 表清单 + 设备树节点 + 子系统对应关系 |
+| EFI 分区 | 分区识别状态 + 挂载/卸载/备份 + 说明 |
+| 指纹管理 | 模板数 + 录入入口 + 解锁日志 + 登录窗解锁开关 |
+| 垃圾清理 | 九类清理项 + 一键清理 |
+| 系统开关 | 睡眠优化 / 快速启动 / 屏蔽更新 / 显卡虚拟化 |
+
+状态栏是**双行**：第一行 CPU / GPU / RAM / SSD，第二行温度 / 功耗 / 上下行 / 电池，
+左边带指纹图标，点一下弹出详细指标面板。所有数据 2 秒刷新一次。
+
+### 14.2 修掉的 bug
+
+| 问题 | 根因 | 修法 |
+|---|---|---|
+| **EFI 识别成整块磁盘** | `SYS ESP` 返回的是 `disk0` 而不是 `disk0s1` | 按 EFI 特性扫所有 `disk*s*` 分区，优先复用已挂载点 |
+| 已挂载时挂载报「failed to mount」 | 无脑调 `diskutil mount` | 先查挂载点，有就直接返回；再加 `mount -t msdos` 与只读兜底 |
+| 清理后目录属主变 root | 清空目录时重建忘了 chown | `empty_dir_keep()` 保留原 uid/gid |
+| 日志被压成一行 | 协议转义把换行清掉了 | `\n` → 字面量 `\\n`，GUI 侧 `Unescape()` 还原 |
+| STATUS 缺四个开关状态 | 一次只问一个，GUI 为每个卡片单开连接 | `sys_status` 一次问完 sleep/fast/upd/gva |
+| `@property loginAgent` 状态写不进 | setter 被自定义 `setLoginAgent:` 覆盖 | 改名 `loginRunning` |
+| 控制台窗口不显示 | 新建 NSWindow 没调 `makeKeyAndOrderFront` | 补上并居中 |
+| 降级采样时数值显示「—」 | `online=0` 时所有文本方法返回占位符 | 本地采样也算有数据，另加 `daemonOK` 区分来源 |
+| kext 列表画到卡片外 | 卡片高度写死 60 | 按条目数算高，改两列排版 |
+| `unescape` 用 `\u0001` 占位 | 编译器报控制字符错误 | 改用 `@@FPCBS@@` 哨兵串 |
+
+### 14.3 新增的守护进程命令
+
+全部由 root `fpcd` 执行，GUI 一次密码都不问：
+
+```
+SYS MON        缓存的实时监控（CPU/GPU/内存/磁盘/网络/温度/功耗/电池）
+SYS ACPI       OpenCore 配置 + SSDT 表 + 设备树 + 子系统体检
+SYS ESP        识别 EFI 分区（分区/挂载点/卷标/大小/是否已挂载）
+SYS MOUNT/UNMOUNT <disk>   挂载/卸载（多重兜底）
+SYS ACT QUERY/SET <id>     四个开关
+```
+
+`MON` 由 `fpcmon.c` 每 2 秒采样一次缓存，GUI 只读缓存，不再反复起子进程；
+温度/功耗走 ZenMaster，单独线程每 6 秒一次，拿不到就退回 SMC。
+`ACPI` 由 `fpcacpi.c` 读 config.plist + 扫 `/Library/Extensions` 与 EFI 的 Kexts 目录 +
+`IORegistryEntry` 查设备树节点，输出 `CFG / T / N / C` 四段。
+
+### 14.4 升级（守护进程需要 root）
+
+GUI 已经装到 `~/Applications/MiConsole.app`，但 `fpcd` 在系统目录，需要 root 替换。
+**在终端里执行**（按指纹即可，图形授权框不行）：
+
+```bash
+sudo /Users/ht/WorkBuddy/2026-11-29-22-38-18/macos-fpc-fingerprint/upgrade-daemon.sh
+```
+
+脚本会备份旧 fpcd → 安装新版 → bootout + bootstrap 重启服务 → 验证 MON/ACPI/ESP/STATUS。
+**不用重启电脑**，执行完回到控制台就能看到完整数据。
+回滚：`sudo cp /usr/local/sbin/fpcd.bak /usr/local/sbin/fpcd && sudo launchctl kickstart -k system/com.fpc.fpcd`
