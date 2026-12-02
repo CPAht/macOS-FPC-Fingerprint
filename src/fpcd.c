@@ -253,7 +253,13 @@ static void auto_learn(const unsigned char *img, double score)
     if (fpc_save_tpl(path, tpl, FPC_W, FPC_H) == 0) {
         logmsg("自适应入库 tpl_%02d.tpl (score %.4f)", idx, score);
         char raw[512];
-        snprintf(raw, sizeof raw, "/usr/local/etc/fpcprint/raw/auto_%02d.pgm", idx);
+        /* 存档跟着模板目录走：加密卷方案下是 <mount>/raw，不再是老的系统路径 */
+        const char *slash = strrchr(g_tpldir, '/');
+        if (slash)
+            snprintf(raw, sizeof raw, "%.*s/raw/auto_%02d.pgm",
+                     (int)(slash - g_tpldir), g_tpldir, idx);
+        else
+            snprintf(raw, sizeof raw, "/usr/local/etc/fpcprint/raw/auto_%02d.pgm", idx);
         FILE *f = fopen(raw, "wb");
         if (f) {
             fprintf(f, "P5\n%d %d\n255\n", FPC_W, FPC_H);
