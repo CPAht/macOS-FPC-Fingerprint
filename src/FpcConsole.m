@@ -257,6 +257,36 @@ static void DrawTextV(NSString *s, NSRect r, NSFont *font, NSColor *color, NSTex
     DrawText(s, NSMakeRect(r.origin.x, y, r.size.width, sz.height + 1), font, color, align);
 }
 
+/* 关键修复：drawRect 之外调用 NSString drawInRect 只画进临时上下文，
+ * 下一次重绘就消失——这就是"卡片白茫茫一片"的原因。
+ * 所有页面文字必须是真正的 NSView 子类，在 drawRect 里绘制。 */
+@interface LabelView : NSView
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) NSFont *font;
+@property (nonatomic, strong) NSColor *ink;
+@property (nonatomic, assign) NSTextAlignment align;
+@end
+
+@implementation LabelView
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty {
+    NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
+    p.alignment = self.align;
+    p.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *at = @{ NSFontAttributeName:self.font ?: [NSFont systemFontOfSize:11],
+                          NSForegroundColorAttributeName:self.ink ?: C_TEXT(),
+                          NSParagraphStyleAttributeName:p };
+    [(self.text ?: @"") drawInRect:self.bounds withAttributes:at];
+}
+@end
+
+static void AddLabel(NSView *parent, NSString *s, NSRect r, NSFont *font, NSColor *color, NSTextAlignment align)
+{
+    LabelView *v = [[LabelView alloc] initWithFrame:r];
+    v.text = s; v.font = font; v.ink = color; v.align = align;
+    [parent addSubview:v];
+}
+
 /* ================================================================== */
 /* 指标                                                                */
 /* ================================================================== */
@@ -1003,7 +1033,7 @@ typedef NS_ENUM(NSInteger, ItemState) {
 
 typedef NS_ENUM(NSInteger, PageID) {
     PageOverview = 0, PageMonitor, PageKext, PageAcpi,
-    PageEfi, PageFinger, PageClean, PageSwitch
+    PageEfi, PageFinger, PageClean, PageSwitch, PageOC
 };
 
 /* ================================================================== */
@@ -1018,7 +1048,7 @@ typedef NS_ENUM(NSInteger, PageID) {
 @property (nonatomic, assign) PageID page;
 @property (nonatomic, strong) RecSet *status;
 @property (nonatomic, strong) ACPIReport *acpi;
-@property (nonatomic, strong) NSString *kextRaw, *espRaw;
+@property (nonatomic, strong) NSString *kextRaw, *espRaw, *ocRaw;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, strong) NSStatusItem *barItem;
 @property (nonatomic, strong) NSPopover *barPopover;
@@ -1043,6 +1073,7 @@ typedef NS_ENUM(NSInteger, PageID) {
 - (void)renderFinger:(CGFloat)w;
 - (void)renderClean:(CGFloat)w;
 - (void)renderSwitch:(CGFloat)w;
+- (void)renderOC:(CGFloat)w;
 - (void)quickAction:(NSString *)key;
 - (void)efiAction:(NSString *)key dev:(NSString *)dev;
 - (void)buildStatusBar;
@@ -1080,9 +1111,9 @@ typedef NS_ENUM(NSInteger, PageID) {
     logo.image = NSApp.applicationIconImage;
     logo.imageScaling = NSImageScaleProportionallyUpOrDown;
     [side addSubview:logo];
-    DrawTextV(@"本机控制台", NSMakeRect(68, 28, 120, 20),
+    AddLabel(side, @"本机控制台", NSMakeRect(68, 28, 120, 20),
               [NSFont systemFontOfSize:14 weight:NSFontWeightBold], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV(@"Ryzen · Hackintosh", NSMakeRect(68, 48, 125, 16),
+    AddLabel(side, @"Ryzen · Hackintosh", NSMakeRect(68, 48, 125, 16),
               [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
 
     self.navRows = [NSMutableArray array];
@@ -1094,11 +1125,12 @@ typedef NS_ENUM(NSInteger, PageID) {
                                         @{@"t":@"EFI 分区",@"s":@"externaldrive"} ] },
         @{ @"title": @"工具", @"rows": @[ @{@"t":@"指纹管理",@"s":@"touchid"},
                                         @{@"t":@"垃圾清理",@"s":@"trash"},
-                                        @{@"t":@"系统开关",@"s":@"switch.2"} ] },
+                                        @{@"t":@"系统开关",@"s":@"switch.2"},
+                                        @{@"t":@"OC / 菜单栏",@"s":@"gearshape.2"} ] },
     ];
     CGFloat y = 92;
     for (NSDictionary *g in groups) {
-        DrawTextV(g[@"title"], NSMakeRect(24, y, 160, 16),
+        AddLabel(side, g[@"title"], NSMakeRect(24, y, 160, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
         y += 20;
         for (NSDictionary *item in g[@"rows"]) {
@@ -1114,7 +1146,7 @@ typedef NS_ENUM(NSInteger, PageID) {
         y += 16;
     }
 
-    DrawTextV(@"v2.1 · 零密码", NSMakeRect(24, frame.size.height - 40, 160, 18),
+    AddLabel(side, @"v2.1 · 零密码", NSMakeRect(24, frame.size.height - 40, 160, 18),
               [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
 
     /* 右侧内容 */
@@ -1135,6 +1167,12 @@ typedef NS_ENUM(NSInteger, PageID) {
     [self showPage:PageOverview];
     [self refresh];
     [self buildStatusBar];
+    /* 调试/自动化：FPC_PAGE=8 直接打开 OC 页 */
+    const char *envPage = getenv("FPC_PAGE");
+    if (envPage) {
+        int p = atoi(envPage);
+        if (p >= 0 && p <= PageOC) [self showPage:(PageID)p];
+    }
 }
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -1159,11 +1197,13 @@ typedef NS_ENUM(NSInteger, PageID) {
         NSString *kx = SysCall(@"KEXT",   4.0, nil);
         NSString *ac = SysCall(@"ACPI",   4.0, nil);
         NSString *es = SysCall(@"ESP",    2.5, nil);
+        NSString *oc = SysCall(@"OCGET",  3.0, nil);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.status  = [RecSet with:st];
             self.kextRaw = kx ?: @"";
             self.acpi    = [ACPIReport parse:ac];
             self.espRaw  = es ?: @"";
+            self.ocRaw   = oc ?: @"";
             self.loading = NO;
             [self renderPage];
         });
@@ -1197,9 +1237,9 @@ typedef NS_ENUM(NSInteger, PageID) {
 }
 
 - (void)heading:(NSString *)title sub:(NSString *)sub y:(CGFloat)y w:(CGFloat)w {
-    DrawTextV(title, NSMakeRect(0, y, w - 100, 26),
+    AddLabel(self.content, title, NSMakeRect(0, y, w - 100, 26),
               [NSFont systemFontOfSize:16 weight:NSFontWeightBold], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV(sub, NSMakeRect(0, y + 27, w - 100, 18),
+    AddLabel(self.content, sub, NSMakeRect(0, y + 27, w - 100, 18),
               [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
 }
 
@@ -1214,6 +1254,7 @@ typedef NS_ENUM(NSInteger, PageID) {
         case PageFinger:   [self renderFinger:w];   break;
         case PageClean:    [self renderClean:w];    break;
         case PageSwitch:   [self renderSwitch:w];   break;
+        case PageOC:       [self renderOC:w];       break;
     }
 }
 
@@ -1249,7 +1290,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     }
     y += 126;
 
-    DrawTextV(@"快捷操作", NSMakeRect(0, y, w, 22),
+    AddLabel(self.content, @"快捷操作", NSMakeRect(0, y, w, 22),
               [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     y += 28;
     NSArray *acts = @[
@@ -1315,16 +1356,16 @@ typedef NS_ENUM(NSInteger, PageID) {
     y += 126;
 
     CardView *c1 = [self card:NSMakeRect(0, y, (w-8-gap)/2, 168)];
-    DrawTextV(@"CPU 走势", NSMakeRect(16, 12, 200, 20),
+    AddLabel(self.content, @"CPU 走势", NSMakeRect(16, 12, 200, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     SparklineView *sp = [[SparklineView alloc] initWithFrame:NSMakeRect(12, 38, c1.bounds.size.width-24, 118)];
     sp.values = [MonitorHub shared].cpuHist; sp.tint = C_ACCENT(); sp.maxValue = 100;
     [c1 addSubview:sp];
 
     CardView *c2 = [self card:NSMakeRect((w-8-gap)/2+gap, y, (w-8-gap)/2, 168)];
-    DrawTextV(@"网络流量", NSMakeRect(16, 12, 200, 20),
+    AddLabel(self.content, @"网络流量", NSMakeRect(16, 12, 200, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV([NSString stringWithFormat:@"↓ %@   ↑ %@", s.downText, s.upText], NSMakeRect(16, 34, c2.bounds.size.width-32, 18),
+    AddLabel(self.content, [NSString stringWithFormat:@"↓ %@   ↑ %@", s.downText, s.upText], NSMakeRect(16, 34, c2.bounds.size.width-32, 18),
               [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
     SparklineView *sp2 = [[SparklineView alloc] initWithFrame:NSMakeRect(12, 58, c2.bounds.size.width-24, 98)];
     sp2.values = [MonitorHub shared].netHist; sp2.tint = C_GREEN();
@@ -1343,9 +1384,9 @@ typedef NS_ENUM(NSInteger, PageID) {
     ];
     CGFloat ry = 14;
     for (NSDictionary *d in rows) {
-        DrawTextV(d[@"k"], NSMakeRect(16, ry, 80, 16),
+        AddLabel(self.content, d[@"k"], NSMakeRect(16, ry, 80, 16),
                   [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium], C_SUB(), NSTextAlignmentLeft);
-        DrawTextV(d[@"v"], NSMakeRect(100, ry, w - 130, 16),
+        AddLabel(self.content, d[@"v"], NSMakeRect(100, ry, w - 130, 16),
                   [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_TEXT(), NSTextAlignmentLeft);
         ry += 18;
     }
@@ -1393,16 +1434,16 @@ typedef NS_ENUM(NSInteger, PageID) {
     CardView *sum = [self card:NSMakeRect(0, 74, w - 8, 86)];
     NSString *verdict = needOK == needTotal ? [NSString stringWithFormat:@"%ld 项 · 齐全", (long)needTotal]
                                             : [NSString stringWithFormat:@"缺 %ld 项", (long)(needTotal - needOK)];
-    DrawTextV(verdict, NSMakeRect(20, 14, 260, 32),
+    AddLabel(self.content, verdict, NSMakeRect(20, 14, 260, 32),
               [NSFont systemFontOfSize:22 weight:NSFontWeightBold], needOK == needTotal ? C_GREEN() : C_ORANGE(), NSTextAlignmentLeft);
-    DrawTextV([NSString stringWithFormat:@"已加载 %ld 个 kext · 必需 / 推荐项 %ld / %ld 正常",
+    AddLabel(self.content, [NSString stringWithFormat:@"已加载 %ld 个 kext · 必需 / 推荐项 %ld / %ld 正常",
                (long)loaded.rows.count, (long)needOK, (long)needTotal],
               NSMakeRect(20, 50, w - 60, 18),
               [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
     (void)sum;
 
     CGFloat y = 176;
-    DrawTextV(@"子系统体检", NSMakeRect(0, y, w, 22),
+    AddLabel(self.content, @"子系统体检", NSMakeRect(0, y, w, 22),
               [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     y += 28;
     NSArray *levels = @[ @"must", @"rec", @"opt", @"info" ];
@@ -1417,9 +1458,9 @@ typedef NS_ENUM(NSInteger, PageID) {
                                                  symbol:st == 2 ? @"checkmark.circle.fill" : @"exclamationmark.circle.fill"
                                                    tint:st == 2 ? C_GREEN() : C_ORANGE()];
         [row addSubview:b];
-        DrawTextV(c[2], NSMakeRect(62, 8, 260, 20),
+        AddLabel(self.content, c[2], NSMakeRect(62, 8, 260, 20),
                   [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV([NSString stringWithFormat:@"%@ · %@", levelName[lv], c[4]],
+        AddLabel(self.content, [NSString stringWithFormat:@"%@ · %@", levelName[lv], c[4]],
                   NSMakeRect(62, 30, w - 100, 18),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
         Pill *p = [[Pill alloc] initWithFrame:NSMakeRect(w - 92, 18, 76, 24)];
@@ -1430,7 +1471,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     }
 
     y += 8;
-    DrawTextV(@"已加载 kext", NSMakeRect(0, y, w, 22),
+    AddLabel(self.content, @"已加载 kext", NSMakeRect(0, y, w, 22),
               [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     y += 28;
     NSArray *sorted = [loaded.rows sortedArrayUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
@@ -1439,7 +1480,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     NSInteger perCol = (sorted.count + 1) / 2;
     CGFloat listH = 34 + (CGFloat)perCol * 19;
     CardView *all = [self card:NSMakeRect(0, y, w - 8, listH)];
-    DrawTextV([NSString stringWithFormat:@"已加载 kext  (%ld)", (long)sorted.count],
+    AddLabel(self.content, [NSString stringWithFormat:@"已加载 kext  (%ld)", (long)sorted.count],
               NSMakeRect(16, 10, 300, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     CGFloat colW = (w - 8 - 32) / 2;
@@ -1448,9 +1489,9 @@ typedef NS_ENUM(NSInteger, PageID) {
         if (r.count < 2) continue;
         NSInteger col = i / perCol, row = i % perCol;
         CGFloat kx = 16 + col * (colW + 8), ky = 36 + row * 19;
-        DrawTextV(r[0], NSMakeRect(kx, ky, colW - 90, 16),
+        AddLabel(self.content, r[0], NSMakeRect(kx, ky, colW - 90, 16),
                   [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV(r[1], NSMakeRect(kx + colW - 88, ky, 76, 16),
+        AddLabel(self.content, r[1], NSMakeRect(kx + colW - 88, ky, 76, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentRight);
     }
     [self finishContent:y + listH];
@@ -1463,7 +1504,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     CGFloat y = 74, gap = 14;
 
     CardView *cfg = [self card:NSMakeRect(0, y, w - 8, 128)];
-    DrawTextV(@"OpenCore 配置", NSMakeRect(16, 12, 240, 20),
+    AddLabel(self.content, @"OpenCore 配置", NSMakeRect(16, 12, 240, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     NSArray *info = @[
         @{ @"k":@"机型", @"v":a.model ?: @"—" },
@@ -1473,30 +1514,30 @@ typedef NS_ENUM(NSInteger, PageID) {
     ];
     for (int i = 0; i < 4; i++) {
         CGFloat iy = 38 + (i / 2) * 38, ix = 16 + (i % 2) * ((w - 40) / 2);
-        DrawTextV(info[i][@"k"], NSMakeRect(ix, iy, 56, 16),
+        AddLabel(self.content, info[i][@"k"], NSMakeRect(ix, iy, 56, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium], C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(info[i][@"v"], NSMakeRect(ix + 58, iy, (w - 40) / 2 - 70, 16),
+        AddLabel(self.content, info[i][@"v"], NSMakeRect(ix + 58, iy, (w - 40) / 2 - 70, 16),
                   [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_TEXT(), NSTextAlignmentLeft);
     }
-    DrawTextV([NSString stringWithFormat:@"boot-args: %@", a.bootargs.length ? a.bootargs : @"—"],
+    AddLabel(self.content, [NSString stringWithFormat:@"boot-args: %@", a.bootargs.length ? a.bootargs : @"—"],
               NSMakeRect(16, 106, w - 40, 16),
               [NSFont systemFontOfSize:9 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
     y += 142;
 
     /* SSDT 表 */
     CardView *tc = [self card:NSMakeRect(0, y, w - 8, 74 + (CGFloat)a.tables.count * 22)];
-    DrawTextV([NSString stringWithFormat:@"SSDT / ACPI 表  (%ld)", (long)a.tables.count],
+    AddLabel(self.content, [NSString stringWithFormat:@"SSDT / ACPI 表  (%ld)", (long)a.tables.count],
               NSMakeRect(16, 12, 300, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     CGFloat ty = 38;
     for (NSArray *t in a.tables) {
         if (t.count < 4) continue;
         BOOL on = [t[2] intValue] == 1;
-        DrawTextV((on ? @"● " : @"○ "), NSMakeRect(18, ty, 20, 16),
+        AddLabel(self.content, (on ? @"● " : @"○ "), NSMakeRect(18, ty, 20, 16),
                   [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], on ? C_GREEN() : C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(t[1], NSMakeRect(38, ty, 260, 16),
+        AddLabel(self.content, t[1], NSMakeRect(38, ty, 260, 16),
                   [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV([NSString stringWithFormat:@"%lld B · %@", [t[3] longLongValue], on ? @"已启用" : @"未启用"],
+        AddLabel(self.content, [NSString stringWithFormat:@"%lld B · %@", [t[3] longLongValue], on ? @"已启用" : @"未启用"],
                   NSMakeRect(310, ty, 300, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
         ty += 22;
@@ -1508,24 +1549,24 @@ typedef NS_ENUM(NSInteger, PageID) {
     CGFloat colW = (w - 8 - gap) / 2;
     CGFloat nodeH = 60 + (CGFloat)a.nodes.count * 19;
     CardView *nc = [self card:NSMakeRect(0, y, colW, nodeH)];
-    DrawTextV([NSString stringWithFormat:@"设备树节点  (%ld)", (long)a.nodes.count],
+    AddLabel(self.content, [NSString stringWithFormat:@"设备树节点  (%ld)", (long)a.nodes.count],
               NSMakeRect(14, 10, colW - 28, 20),
               [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     CGFloat ny = 36;
     for (NSArray *n in a.nodes) {
         if (n.count < 3) continue;
-        DrawTextV(n[1], NSMakeRect(14, ny, 78, 16),
+        AddLabel(self.content, n[1], NSMakeRect(14, ny, 78, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium], C_ACCENT(), NSTextAlignmentLeft);
-        DrawTextV(n[2], NSMakeRect(96, ny, colW - 120, 16),
+        AddLabel(self.content, n[2], NSMakeRect(96, ny, colW - 120, 16),
                   [NSFont systemFontOfSize:9 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(((NSString *)n[3]).length ? n[3] : @"—", NSMakeRect(14, ny + 12, colW - 28, 12),
+        AddLabel(self.content, ((NSString *)n[3]).length ? n[3] : @"—", NSMakeRect(14, ny + 12, colW - 28, 12),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
         ny += 19;
     }
 
     CGFloat chkH = 60 + (CGFloat)a.checks.count * 38;
     CardView *cc = [self card:NSMakeRect(colW + gap, y, colW, chkH)];
-    DrawTextV([NSString stringWithFormat:@"子系统体检  (%ld)", (long)a.checks.count],
+    AddLabel(self.content, [NSString stringWithFormat:@"子系统体检  (%ld)", (long)a.checks.count],
               NSMakeRect(14, 10, colW - 28, 20),
               [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     CGFloat cy = 36;
@@ -1533,13 +1574,13 @@ typedef NS_ENUM(NSInteger, PageID) {
         if (c.count < 6) continue;
         int st = [c[1] intValue];
         NSColor *tc = st == 2 ? C_GREEN() : (st == 3 ? C_ORANGE() : C_TERT());
-        DrawTextV((st == 2 ? @"●" : @"○"), NSMakeRect(14, cy, 16, 16),
+        AddLabel(self.content, (st == 2 ? @"●" : @"○"), NSMakeRect(14, cy, 16, 16),
                   [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], tc, NSTextAlignmentLeft);
-        DrawTextV(c[2], NSMakeRect(30, cy, 90, 16),
+        AddLabel(self.content, c[2], NSMakeRect(30, cy, 90, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV(c[3], NSMakeRect(30, cy + 15, colW - 46, 14),
+        AddLabel(self.content, c[3], NSMakeRect(30, cy + 15, colW - 46, 14),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
-        DrawTextV(c[4], NSMakeRect(30, cy + 28, colW - 46, 14),
+        AddLabel(self.content, c[4], NSMakeRect(30, cy + 28, colW - 46, 14),
                   [NSFont systemFontOfSize:8 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
         cy += 38;
     }
@@ -1550,28 +1591,28 @@ typedef NS_ENUM(NSInteger, PageID) {
     if (a.pci.count) {
         CGFloat pciH = 44 + (CGFloat)a.pci.count * 20;
         CardView *pc = [self card:NSMakeRect(0, y, w - 8, pciH)];
-        DrawTextV([NSString stringWithFormat:@"PCI 设备  (%ld) · vendor:device 可对着 kext 的 IOPCIMatch 查",
+        AddLabel(self.content, [NSString stringWithFormat:@"PCI 设备  (%ld) · vendor:device 可对着 kext 的 IOPCIMatch 查",
                    (long)a.pci.count],
                   NSMakeRect(16, 10, w - 40, 20),
                   [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV(@"名称", NSMakeRect(16, 32, 130, 14),
+        AddLabel(self.content, @"名称", NSMakeRect(16, 32, 130, 14),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(@"IOName", NSMakeRect(150, 32, 90, 14),
+        AddLabel(self.content, @"IOName", NSMakeRect(150, 32, 90, 14),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(@"vendor:device", NSMakeRect(244, 32, 90, 14),
+        AddLabel(self.content, @"vendor:device", NSMakeRect(244, 32, 90, 14),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
-        DrawTextV(@"IOService 路径", NSMakeRect(340, 32, w - 360, 14),
+        AddLabel(self.content, @"IOService 路径", NSMakeRect(340, 32, w - 360, 14),
                   [NSFont systemFontOfSize:8.5 weight:NSFontWeightSemibold], C_TERT(), NSTextAlignmentLeft);
         CGFloat py = 48;
         for (NSArray *d in a.pci) {
             if (d.count < 5) continue;
-            DrawTextV(d[1], NSMakeRect(16, py, 130, 16),
+            AddLabel(self.content, d[1], NSMakeRect(16, py, 130, 16),
                       [NSFont systemFontOfSize:9 weight:NSFontWeightMedium], C_ACCENT(), NSTextAlignmentLeft);
-            DrawTextV(d[2], NSMakeRect(150, py, 90, 16),
+            AddLabel(self.content, d[2], NSMakeRect(150, py, 90, 16),
                       [NSFont systemFontOfSize:9 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
-            DrawTextV(d[3], NSMakeRect(244, py, 90, 16),
+            AddLabel(self.content, d[3], NSMakeRect(244, py, 90, 16),
                       [NSFont systemFontOfSize:9 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-            DrawTextV(d[4], NSMakeRect(340, py, w - 360, 16),
+            AddLabel(self.content, d[4], NSMakeRect(340, py, w - 360, 16),
                       [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
             py += 20;
         }
@@ -1594,12 +1635,12 @@ typedef NS_ENUM(NSInteger, PageID) {
     BadgeView *b = [[BadgeView alloc] initWithFrame:NSMakeRect(18, 18, 52, 52)
                                              symbol:@"externaldrive" tint:C_BLUE()];
     [hero addSubview:b];
-    DrawTextV(mounted ? @"EFI 已挂载" : @"EFI 未挂载", NSMakeRect(88, 18, 300, 26),
+    AddLabel(self.content, mounted ? @"EFI 已挂载" : @"EFI 未挂载", NSMakeRect(88, 18, 300, 26),
               [NSFont systemFontOfSize:18 weight:NSFontWeightBold], mounted ? C_GREEN() : C_ORANGE(), NSTextAlignmentLeft);
-    DrawTextV([NSString stringWithFormat:@"%@  ·  %@  ·  %@", dev, label, FormatBytes((unsigned long long)bytes)],
+    AddLabel(self.content, [NSString stringWithFormat:@"%@  ·  %@  ·  %@", dev, label, FormatBytes((unsigned long long)bytes)],
               NSMakeRect(88, 50, w - 120, 18),
               [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
-    DrawTextV(mounted ? mp : @"点「挂载」后可在访达中打开", NSMakeRect(88, 72, w - 120, 18),
+    AddLabel(self.content, mounted ? mp : @"点「挂载」后可在访达中打开", NSMakeRect(88, 72, w - 120, 18),
               [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_TERT(), NSTextAlignmentLeft);
     Pill *p = [[Pill alloc] initWithFrame:NSMakeRect(88, 96, 110, 24)];
     p.text = mounted ? @"已挂载" : @"未挂载";
@@ -1624,7 +1665,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     y += 100;
 
     CardView *tip = [self card:NSMakeRect(0, y, w - 8, 106)];
-    DrawTextV(@"说明", NSMakeRect(16, 12, 120, 20),
+    AddLabel(self.content, @"说明", NSMakeRect(16, 12, 120, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
     NSArray *lines = @[
         @"• 识别逻辑按 EFI 特性定位分区，已挂载时直接复用挂载点，不再误报整块磁盘。",
@@ -1633,7 +1674,7 @@ typedef NS_ENUM(NSInteger, PageID) {
     ];
     CGFloat ly = 38;
     for (NSString *line in lines) {
-        DrawTextV(line, NSMakeRect(16, ly, w - 44, 16),
+        AddLabel(self.content, line, NSMakeRect(16, ly, w - 44, 16),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
         ly += 20;
     }
@@ -1664,9 +1705,9 @@ typedef NS_ENUM(NSInteger, PageID) {
     CardView *hero = [self card:NSMakeRect(0, 74, w - 8, 120)];
     BadgeView *b = [[BadgeView alloc] initWithFrame:NSMakeRect(18, 20, 56, 56) symbol:@"touchid" tint:C_ACCENT()];
     [hero addSubview:b];
-    DrawTextV(@"指纹识别", NSMakeRect(92, 18, 260, 26),
+    AddLabel(self.content, @"指纹识别", NSMakeRect(92, 18, 260, 26),
               [NSFont systemFontOfSize:18 weight:NSFontWeightBold], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV([NSString stringWithFormat:@"已录入 %@ 枚模板 · 锁屏 / 登录窗自动解锁", tpl],
+    AddLabel(self.content, [NSString stringWithFormat:@"已录入 %@ 枚模板 · 锁屏 / 登录窗自动解锁", tpl],
               NSMakeRect(92, 48, w - 130, 18),
               [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
     Pill *p = [[Pill alloc] initWithFrame:NSMakeRect(92, 76, 130, 24)];
@@ -1691,19 +1732,19 @@ typedef NS_ENUM(NSInteger, PageID) {
     y += 100;
 
     CardView *sw = [self card:NSMakeRect(0, y, w - 8, 140)];
-    DrawTextV(@"解锁行为", NSMakeRect(16, 12, 240, 20),
+    AddLabel(self.content, @"解锁行为", NSMakeRect(16, 12, 240, 20),
               [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV(@"登录窗指纹解锁", NSMakeRect(16, 46, 180, 20),
+    AddLabel(self.content, @"登录窗指纹解锁", NSMakeRect(16, 46, 180, 20),
               [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV(@"在锁屏与登录窗自动注入密码", NSMakeRect(16, 66, 300, 16),
+    AddLabel(self.content, @"在锁屏与登录窗自动注入密码", NSMakeRect(16, 66, 300, 16),
               [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
     ToggleSwitch *tg = [[ToggleSwitch alloc] initWithFrame:NSMakeRect(w - 86, 46, 56, 26)];
     tg.on = [lw isEqualToString:@"1"];
     tg.target = self; tg.action = @selector(toggleLoginwin:);
     [sw addSubview:tg];
-    DrawTextV(@"采集服务", NSMakeRect(16, 100, 180, 20),
+    AddLabel(self.content, @"采集服务", NSMakeRect(16, 100, 180, 20),
               [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
-    DrawTextV(@"由守护进程常驻，指纹随按随识别", NSMakeRect(16, 120, 300, 16),
+    AddLabel(self.content, @"由守护进程常驻，指纹随按随识别", NSMakeRect(16, 120, 300, 16),
               [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
     [self finishContent:y + 140];
 }
@@ -1775,9 +1816,9 @@ typedef NS_ENUM(NSInteger, PageID) {
     CGFloat y = 74;
     for (NSDictionary *d in items) {
         CardView *row = [self card:NSMakeRect(0, y, w - 8, 76)];
-        DrawTextV(d[@"t"], NSMakeRect(16, 14, 240, 20),
+        AddLabel(self.content, d[@"t"], NSMakeRect(16, 14, 240, 20),
                   [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
-        DrawTextV(d[@"s"], NSMakeRect(16, 38, w - 110, 18),
+        AddLabel(self.content, d[@"s"], NSMakeRect(16, 38, w - 110, 18),
                   [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
         ToggleSwitch *tg = [[ToggleSwitch alloc] initWithFrame:NSMakeRect(w - 86, 24, 56, 26)];
         tg.on = [[d[@"v"] description] isEqualToString:@"1"];
@@ -1805,6 +1846,113 @@ typedef NS_ENUM(NSInteger, PageID) {
         if (!r) [self toast:@"设置失败" msg:err ?: @"无应答"];
         [self refresh];
     }];
+}
+
+/* ---------- OpenCore Configurator + Sheer ---------- */
+- (void)ocAction:(ActionTileView *)tile {
+    NSString *cmd = objc_getAssociatedObject(tile, "fpc.cmd") ?: @"";
+    [self runSys:cmd then:^(NSString *r, NSString *err) {
+        if (!r) [self toast:@"写入失败" msg:err ?: @"无应答"];
+        else    [self toast:@"已写入" msg:@"config.plist 已自动备份，重启生效"];
+        [self refresh];
+    }];
+}
+
+- (void)renderOC:(CGFloat)w {
+    [self heading:@"OC / 菜单栏" sub:@"OpenCore Configurator 配置读写 · Sheer 透明菜单栏" y:24 w:w];
+
+    RecSet *oc = [RecSet with:self.ocRaw];
+    NSString *path = [oc get:0 key:@"path"] ?: @"未找到 EFI 分区里的 config.plist";
+    NSString *boot = [oc get:0 key:@"bootargs"] ?: @"—";
+    NSString *sip  = [oc get:0 key:@"sip"] ?: @"—";
+    NSString *secure = [oc get:0 key:@"secureboot"] ?: @"—";
+
+    CardView *card = [self card:NSMakeRect(0, 74, w - 8, 142)];
+    (void)card;
+    AddLabel(self.content, @"OpenCore 配置", NSMakeRect(16, 88, 240, 20),
+              [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    NSArray *info = @[
+        @{ @"k":@"boot-args", @"v":boot }, @{ @"k":@"SIP", @"v":sip },
+        @{ @"k":@"SecureBoot", @"v":secure }, @{ @"k":@"配置文件", @"v":path }
+    ];
+    for (int i = 0; i < (int)info.count; i++) {
+        CGFloat iy = 116 + i * 22;
+        AddLabel(self.content, info[i][@"k"], NSMakeRect(16, iy, 90, 16),
+                  [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], C_TERT(), NSTextAlignmentLeft);
+        AddLabel(self.content, info[i][@"v"], NSMakeRect(108, iy, w - 140, 16),
+                  [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_TEXT(), NSTextAlignmentLeft);
+    }
+
+    CGFloat y = 230;
+    AddLabel(self.content, @"快捷修改（写入前自动备份）", NSMakeRect(0, y, w, 22),
+              [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    y += 30;
+    CGFloat gap = 12, bw = (w - 8 - 3 * gap) / 4;
+    NSMutableArray *acts = [NSMutableArray array];
+    NSString *newBoot = [boot stringByReplacingOccurrencesOfString:@"-v" withString:@""];
+    newBoot = [newBoot stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    [acts addObject:@{ @"t":@"去掉 -v", @"s":@"减少开机日志", @"c":@"OCSET bootargs ", @"a":newBoot }];
+    [acts addObject:@{ @"t":@"关闭 SIP", @"s":@"csr-active-config 0x77", @"c":@"OCSET sip 0x77", @"a":@"" }];
+    [acts addObject:@{ @"t":@"开启 SIP", @"s":@"csr-active-config 0x00", @"c":@"OCSET sip 0x00", @"a":@"" }];
+    [acts addObject:@{ @"t":@"关 SecureBoot", @"s":@"SecureBootModel Disabled", @"c":@"OCSET secureboot Disabled", @"a":@"" }];
+    for (int i = 0; i < (int)acts.count; i++) {
+        NSDictionary *d = acts[i];
+        ActionTileView *tile = [[ActionTileView alloc] initWithFrame:NSMakeRect(i * (bw + gap), y, bw, 72)];
+        tile.title = d[@"t"]; tile.sub = d[@"s"];
+        tile.symbol = @"wrench.and.screwdriver"; tile.tint = C_ACCENT();
+        NSString *cmd = [d[@"c"] stringByAppendingString:d[@"a"]];
+        objc_setAssociatedObject(tile, "fpc.cmd", cmd, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak ActionTileView *weakTile = tile;
+        tile.action = ^{ if (weakTile) [self ocAction:weakTile]; };
+        [self.content addSubview:tile];
+    }
+    y += 92;
+
+    AddLabel(self.content, @"Kext 开关（按 config.plist 里的顺序）", NSMakeRect(0, y, w, 22),
+              [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    y += 30;
+    NSString *kexts = [oc get:0 key:@"kexts"] ?: @"";
+    NSArray *list = [kexts componentsSeparatedByString:@","];
+    int shown = 0;
+    for (NSString *ent in list) {
+        NSArray *kv = [ent componentsSeparatedByString:@":"];
+        if (kv.count < 2 || ![(NSString *)kv[0] length]) continue;
+        CardView *row = [self card:NSMakeRect(0, y, w - 8, 52)];
+        (void)row;
+        AddLabel(self.content, kv[0], NSMakeRect(16, y + 10, w - 180, 20),
+                  [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], C_TEXT(), NSTextAlignmentLeft);
+        AddLabel(self.content, [kv[1] isEqualToString:@"1"] ? @"已启用" : @"已停用",
+                  NSMakeRect(w - 170, y + 12, 70, 16),
+                  [NSFont systemFontOfSize:10 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentRight);
+        ActionTileView *btn = [[ActionTileView alloc] initWithFrame:NSMakeRect(w - 92, y + 8, 72, 36)];
+        btn.title = [kv[1] isEqualToString:@"1"] ? @"停用" : @"启用";
+        btn.sub = @""; btn.symbol = @"switch.2"; btn.tint = C_BLUE();
+        NSString *cmd = [NSString stringWithFormat:@"OCSET kext%d %@", shown,
+                         [kv[1] isEqualToString:@"1"] ? @"0" : @"1"];
+        objc_setAssociatedObject(btn, "fpc.cmd", cmd, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak ActionTileView *weakBtn = btn;
+        btn.action = ^{ if (weakBtn) [self ocAction:weakBtn]; };
+        [self.content addSubview:btn];
+        y += 60;
+        if (++shown >= 12) break;
+    }
+
+    CardView *sheer = [self card:NSMakeRect(0, y + 6, w - 8, 96)];
+    (void)sheer;
+    AddLabel(self.content, @"Sheer · 透明菜单栏", NSMakeRect(16, y + 16, 260, 20),
+              [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], C_TEXT(), NSTextAlignmentLeft);
+    AddLabel(self.content, @"状态栏按 Sheer 的 template-mask 方式绘制：文字随菜单栏底色自动变白 / 变黑，无需彩色图标。",
+              NSMakeRect(16, y + 40, w - 40, 16),
+              [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular], C_SUB(), NSTextAlignmentLeft);
+    ActionTileView *launch = [[ActionTileView alloc] initWithFrame:NSMakeRect(16, y + 60, 140, 34)];
+    launch.title = @"打开 Sheer"; launch.sub = @""; launch.symbol = @"app.badge"; launch.tint = C_ACCENT();
+    launch.action = ^{
+        NSURL *u = [NSURL fileURLWithPath:@"/Applications/Sheer.app"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:u.path]) [[NSWorkspace sharedWorkspace] openURL:u];
+        else [self toast:@"未安装" msg:@"系统里没有 Sheer.app"];
+    };
+    [self.content addSubview:launch];
+    [self finishContent:y + 118];
 }
 
 - (void)quickAction:(NSString *)key {
@@ -2250,7 +2398,20 @@ static NSImage *BarTemplateImage(NSArray<NSDictionary *> *cells)
 @property (nonatomic, strong) ConsoleController *controller;
 @end
 @implementation ConsoleAppDelegate
+/* 用户要求"状态栏合成一个"：Stats / Status Trio 会另外画一组同样的 CPU/GPU/
+ * RAM 指标，挤在菜单栏右侧。这里默认接管，把重复的状态项关掉；
+ * 想恢复它们：defaults write com.fpc.console ExclusiveMenuBar -bool NO */
+- (void)takeOverMenuBar:(NSTimer *)t {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"ExclusiveMenuBar"]) return;
+    for (NSString *bid in @[ @"eu.exelban.Stats", @"com.lingsmbp.StatusTrio" ]) {
+        for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid])
+            [a terminate];
+    }
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{ @"ExclusiveMenuBar":@YES }];
+    [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(takeOverMenuBar:) userInfo:nil repeats:NO];
+    [NSTimer scheduledTimerWithTimeInterval:30.0 target:self selector:@selector(takeOverMenuBar:) userInfo:nil repeats:YES];
     self.controller = [ConsoleController new];
     /* --panel: 只弹控制面板，用于截图 / 调试，不显示主窗口 */
     BOOL panelOnly = NO;

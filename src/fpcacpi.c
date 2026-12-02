@@ -279,7 +279,7 @@ static void node_prop(const char *name, char *out, size_t n)
 /* 配置与 ACPI 表                                                      */
 /* ------------------------------------------------------------------ */
 
-static int find_config(char *out, size_t n)
+int fpc_find_config(char *out, size_t n)
 {
     static const char *fixed[] = {
         "/Volumes/EFI/EFI/OC/config.plist",
@@ -364,6 +364,83 @@ static void cstr_at(CFDictionaryRef d, const char *key, char *out, size_t n)
 }
 
 /* ------------------------------------------------------------------ */
+/* OpenCore Configurator 风格：config.plist 关键项一览                  */
+/* 输出：path|..;;bootargs|..;;sip|..;;secureboot|..;;ocver|..;;kexts|名字:1/0,...
+ * 全部字段已净化，可直接用 SplitRecords 解析。                          */
+/* ------------------------------------------------------------------ */
+int oc_report(int fd)
+{
+    char path[1024] = {0};
+    if (!fpc_find_config(path, sizeof path)) { dprintf(fd, "FAIL no-config\n"); return 1; }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { dprintf(fd, "FAIL no-config\n"); return 1; }
+    fseek(fp, 0, SEEK_END); long sz = ftell(fp); rewind(fp);
+    if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(fp); dprintf(fd, "FAIL bad-config\n"); return 1; }
+    CFMutableDataRef md = CFDataCreateMutable(kCFAllocatorDefault, (CFIndex)sz);
+    CFDataSetLength(md, (CFIndex)sz);
+    if (fread(CFDataGetMutableBytePtr(md), 1, (size_t)sz, fp) != (size_t)sz) {
+        fclose(fp); CFRelease(md); dprintf(fd, "FAIL bad-config\n"); return 1;
+    }
+    fclose(fp);
+
+    CFPropertyListFormat fmt = kCFPropertyListXMLFormat_v1_0;
+    CFErrorRef err = NULL;
+    CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, md,
+                                    kCFPropertyListImmutable, &fmt, &err);
+    CFRelease(md);
+    if (err) CFRelease(err);
+    if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        if (plist) CFRelease(plist);
+        dprintf(fd, "FAIL bad-config\n"); return 1;
+    }
+    CFDictionaryRef root = (CFDictionaryRef)plist;
+
+    char boot[512] = {0}, sip[64] = {0}, secure[64] = {0}, ocver[64] = {0};
+    CFDictionaryRef nv = dict_at(root, "NVRAM");
+    CFDictionaryRef add = nv ? dict_at(nv, "Add") : NULL;
+    CFDictionaryRef guid = add ? dict_at(add, "7C436110-AB2A-4BBB-A880-FE41995C9F82") : NULL;
+    cstr_at(guid, "boot-args", boot, sizeof boot);
+    cstr_at(guid, "csr-active-config", sip, sizeof sip);
+    CFDictionaryRef misc = dict_at(root, "Misc");
+    CFDictionaryRef sec = misc ? dict_at(misc, "Security") : NULL;
+    cstr_at(sec, "SecureBootModel", secure, sizeof secure);
+    CFDictionaryRef oc = dict_at(root, "OC");
+    CFDictionaryRef ocpi = oc ? dict_at(oc, "Runtime") : NULL;
+    cstr_at(ocpi, "OCVersion", ocver, sizeof ocver);
+
+    char payload[8192];
+    Buf b; binit(&b, payload, sizeof payload);
+    char tmp[1024];
+    clean_field(path, tmp, sizeof tmp); badd(&b, "path|%s", tmp);
+    clean_field(boot, tmp, sizeof tmp); badd(&b, ";;bootargs|%s", tmp);
+    clean_field(sip, tmp, sizeof tmp); badd(&b, ";;sip|%s", tmp);
+    clean_field(secure, tmp, sizeof tmp); badd(&b, ";;secureboot|%s", tmp);
+    clean_field(ocver, tmp, sizeof tmp); badd(&b, ";;ocver|%s", tmp);
+
+    badd(&b, ";;kexts|");
+    CFArrayRef kern = array_at(dict_at(root, "Kernel"), "Add");
+    int first = 1;
+    if (kern) {
+        for (CFIndex i = 0; i < CFArrayGetCount(kern); i++) {
+            CFTypeRef it = CFArrayGetValueAtIndex(kern, i);
+            if (CFGetTypeID(it) != CFDictionaryGetTypeID()) continue;
+            CFDictionaryRef d = (CFDictionaryRef)it;
+            char name[128] = {0};
+            cstr_at(d, "Path", name, sizeof name);
+            if (!name[0]) cstr_at(d, "BundlePath", name, sizeof name);
+            if (!name[0]) continue;
+            clean_field(name, tmp, sizeof tmp);
+            badd(&b, "%s%s:%d", first ? "" : ",", tmp, bool_at(d, "Enabled", 0));
+            first = 0;
+        }
+    }
+    dprintf(fd, "OK %s\n", b.p);
+    CFRelease(plist);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* 体检定义                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -409,7 +486,7 @@ int acpi_report(int fd)
     collect_nodes();
     collect_pci();
 
-    int has_cfg = find_config(cfgpath, sizeof cfgpath);
+    int has_cfg = fpc_find_config(cfgpath, sizeof cfgpath);
     CFDictionaryRef root = NULL;
     char product[128] = "", bootargs[512] = "";
     int acpi_enabled = 0, acpi_total = 0, kext_enabled = 0, kext_total = 0;

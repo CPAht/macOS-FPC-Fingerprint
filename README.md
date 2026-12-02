@@ -588,3 +588,50 @@ SYS BT <0|1>        蓝牙开关
 名称 / IOName / vendor:device / IOService 路径。
 实测读到 MCHC 1022:1630、P010 1022:1632、GPP4 1022:1634 等，
 对着 kext 的 `IOPCIMatch` 就能查该装什么驱动。
+
+## 16. v2.3：白屏 / 状态栏 / FPC 登录窗修复
+
+### 16.1 卡片白茫茫的根因
+所有页面文字原先是用 `NSString drawInRect:` 直接画进窗口上下文的，
+不是 `NSView` 子视图。首次画出来后，每次 2 秒监控刷新都会把窗口重绘，
+卡片背景盖住文字，于是只剩卡片边框和图标。
+修复：新增 `LabelView`，把 61 处 `DrawTextV()` 改成 `AddLabel()`，
+文字作为真正的子视图参与重绘。
+
+### 16.2 状态栏聚拢
+- 图片高度 24pt，严格贴合菜单栏，不再有文字飘到屏幕外；
+- 列间距 2pt、左右内边距 1pt，六列总宽约 220pt，与参考图一致；
+- 标签 9pt、数值 12pt 等宽数字，template image 自动黑白适配；
+- 默认接管菜单栏：启动时退出 Stats / Status Trio 的重复状态项。
+  恢复：`defaults write com.fpc.console ExclusiveMenuBar -bool NO`
+
+### 16.3 FPC 开机解锁失效的根因
+日志显示指纹比对成功（`OK 0.6138`），但密码注入后仍停在登录窗。
+原因是 **TCC 辅助功能授权记的是旧版 cdhash**：
+- `/Applications/FpcUnlock.app` 的 cdhash = `caef7895…`
+- `/usr/local/libexec/fpc/FpcUnlock` = `e4402d92…`
+- 系统 TCC 里 `com.fpc.unlock` 记的是 `335b1062…`
+三者不一致，`AXIsProcessTrusted()` 在登录窗阶段返回 0，
+`CGEventPostToPid` 被系统丢弃。
+
+修复脚本 `upgrade-daemon.sh` 会：
+1. 把同一份新 FpcUnlock 装到 `/Applications` 和 `/usr/local/libexec/fpc`；
+2. 用 `csreq` 按当前 cdhash 重写 TCC 里 `com.fpc.unlock` 的授权；
+3. 重启 `fpcd` 与 `com.fpc.loginwindow`；
+4. 顺带安装支持 `SYS OCGET / OCSET` 的新 fpcd。
+
+执行一次：
+```
+sudo /Users/ht/WorkBuddy/2026-11-29-22-38-18/macos-fpc-fingerprint/upgrade-daemon.sh
+```
+之后重启一次让 TCC 缓存刷新。注意：FileVault 开启时开机第一次解密在 EFI 阶段，
+任何 macOS 用户态方案都无法介入，这一条仍然无解。
+
+## 17. v2.3：Sheer / OpenCore Configurator 能力整合
+
+- **Sheer**：透明菜单栏的 template-mask 画法已并入状态栏；
+  「OC / 菜单栏」页提供一键打开 Sheer 的入口。
+- **OpenCore Configurator**：`SYS OCGET` 读 config.plist 的
+  boot-args / csr-active-config / SecureBootModel / OCVersion / Kernel.Add 开关；
+  `SYS OCSET` 白名单写入（bootargs / sip / secureboot / kext&lt;N&gt;），
+  写前自动备份为 `config.plist.fpc-<时间戳>.bak`。全部由 root 守护进程完成。

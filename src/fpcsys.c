@@ -972,6 +972,46 @@ static int sys_panel_set(int fd, const char *cmd, const char *arg)
 }
 
 /* ------------------------------------------------------------------ */
+/* OpenCore Configurator 风格写入：白名单 + 自动备份                    */
+/* ------------------------------------------------------------------ */
+static int sys_ocset(int fd, const char *key, const char *val)
+{
+    char path[1024] = {0};
+    if (!fpc_find_config(path, sizeof path)) { reply(fd, "FAIL no-config"); return 1; }
+
+    char expr[768] = {0};
+    static const char *guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
+    if (strcmp(key, "bootargs") == 0) {
+        if (strlen(val) > 256) { reply(fd, "FAIL too-long"); return 1; }
+        snprintf(expr, sizeof expr, "Set :NVRAM:Add:%s:boot-args %s", guid, val);
+    } else if (strcmp(key, "sip") == 0) {
+        if (strlen(val) > 16) { reply(fd, "FAIL too-long"); return 1; }
+        snprintf(expr, sizeof expr, "Set :NVRAM:Add:%s:csr-active-config %s", guid, val);
+    } else if (strcmp(key, "secureboot") == 0) {
+        if (strlen(val) > 32) { reply(fd, "FAIL too-long"); return 1; }
+        snprintf(expr, sizeof expr, "Set :Misc:Security:SecureBootModel %s", val);
+    } else if (strncmp(key, "kext", 4) == 0) {
+        int idx = atoi(key + 4);
+        if (idx < 0 || idx > 256) { reply(fd, "FAIL bad-index"); return 1; }
+        if (strcmp(val, "1") != 0 && strcmp(val, "0") != 0) { reply(fd, "FAIL bad-value"); return 1; }
+        snprintf(expr, sizeof expr, "Set :Kernel:Add:%d:Enabled %s", idx,
+                 strcmp(val, "1") == 0 ? "true" : "false");
+    } else {
+        reply(fd, "FAIL bad-key"); return 1;
+    }
+
+    char bak[1100];
+    snprintf(bak, sizeof bak, "%s.fpc-%ld.bak", path, (long)time(NULL));
+    char *cp[] = { "/bin/cp", "-p", path, bak, NULL };
+    int st = 0;
+    fpc_runv(cp, NULL, 0, &st, 3000);
+
+    char *pb[] = { "/usr/libexec/PlistBuddy", "-c", expr, path, NULL };
+    if (fpc_runv(pb, NULL, 0, &st, 6000) == 0 && st == 0) { reply(fd, "OK"); return 1; }
+    reply(fd, "FAIL write-config"); return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* 分发                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1007,6 +1047,11 @@ int sys_handle(int fd, const char *line, uid_t uid, uid_t owner_uid)
     if (strcmp(cmd, "ESP") == 0)      return sys_esp(fd);
     if (strcmp(cmd, "BACKUP") == 0)   return sys_backup(fd);
     if (strcmp(cmd, "ACPI") == 0)     return acpi_report(fd);
+    if (strcmp(cmd, "OCGET") == 0)    return oc_report(fd);
+    if (strcmp(cmd, "OCSET") == 0) {
+        if (nw < 3) { reply(fd, "FAIL bad-request"); return 1; }
+        return sys_ocset(fd, w[1], w[2]);
+    }
 
     if (strcmp(cmd, "MON") == 0) {
         static char out[2048];
