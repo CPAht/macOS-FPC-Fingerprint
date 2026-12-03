@@ -413,7 +413,7 @@ v2.x 曾内置一个 Objective-C 写的「本机控制台」，把监控、清�
 一个独立的轻量菜单栏 App，把两件事聚拢到一个透明轮廓图标里：
 
 - **FPC1022 指纹**：录入 / 管理 / 单次验证，状态直观显示模板数
-- **RyzenAdj 电源**：自适应调度（Idle/Medium/High/Turbo 四级自动换挡）+ 四档手动功率（静音 60℃ / 续航 55℃ / 性能 85℃ / Turbo 86℃ 28W）+ SMU 实时状态
+- **RyzenAdj 电源**：自适应调度（Idle/Medium/High/Turbo 四级自动换挡）+ 四档手动功率（静音 60℃ / 续航 55℃ / 性能 85℃ / Turbo 95℃ 45W 满功耗）+ SMU 实时状态
 
 **不提权、不弹密码框**：所有特权操作由本项目的 root 守护进程 `fpcd` 和
 RyzenAdj 脚本完成，App 只通过 Unix socket / 脚本调用。
@@ -438,7 +438,7 @@ App 启动时通过 `SMAppService.mainApp` 自动注册登录项。
 | 模块 | 依赖 |
 |---|---|
 | 指纹 | root 守护进程 `fpcd`，socket `/var/run/fpcd.sock`；FPC1022（VID 10a5 / PID 9200） |
-| 电源 | `~/Documents/codex/scripts/run_ryzenadj_*.sh`（含 Turbo 86℃/28W 手动档）+ `show_ryzenadj_status.sh` |
+| 电源 | `~/Documents/codex/scripts/run_ryzenadj_*.sh`（含 Turbo 95℃/45W 满功耗手动档）+ `show_ryzenadj_status.sh` |
 | 状态 | `~/Library/Application Support/ryzenadj-macos/active-profile` / `active-args` |
 
 电源档位脚本路径在 `FpPowerMenu/Sources/FpPowerMenu/RyzenAdjService.swift`
