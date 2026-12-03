@@ -5,7 +5,7 @@ import Foundation
 /// 普通用户即可触发，不弹系统授权框）。
 public enum RyzenAdjService {
     public enum Profile: String, CaseIterable, Identifiable {
-        case auto, silent60, endurance55, performance85
+        case auto, silent60, endurance55, performance85, turbo86
 
         public var id: String { rawValue }
 
@@ -15,6 +15,7 @@ public enum RyzenAdjService {
             case .silent60: return "静音 60℃"
             case .endurance55: return "续航 55℃"
             case .performance85: return "性能 85℃"
+            case .turbo86: return "Turbo 86℃（28W）"
             }
         }
 
@@ -24,6 +25,7 @@ public enum RyzenAdjService {
             case .silent60: return "tctl 60℃ · STAPM 15W · Fast 18W · VRM 35A"
             case .endurance55: return "tctl 55℃ · STAPM 12W · Fast 12W · VRM 30A"
             case .performance85: return "tctl 85℃ · STAPM 25W · Fast 30W · VRM 45A"
+            case .turbo86: return "tctl 86℃ · STAPM 28W · Fast 34W · VRM 46A（手动锁定，自适应让位）"
             }
         }
 
@@ -33,6 +35,7 @@ public enum RyzenAdjService {
             case .silent60: return "run_ryzenadj_performance60.sh"
             case .endurance55: return "run_ryzenadj_endurance.sh"
             case .performance85: return "run_ryzenadj_performance.sh"
+            case .turbo86: return "run_ryzenadj_turbo.sh"
             }
         }
     }
@@ -51,6 +54,7 @@ public enum RyzenAdjService {
         if prof.hasPrefix("autoscale") { return .auto }
         if args.contains("tctl-temp=60") { return .silent60 }
         if args.contains("tctl-temp=55") { return .endurance55 }
+        if args.contains("tctl-temp=86") { return .turbo86 }
         if args.contains("tctl-temp=85") { return .performance85 }
         return .auto
     }
