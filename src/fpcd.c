@@ -33,6 +33,9 @@
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <CoreFoundation/CoreFoundation.h>
 
 /* 加密模板库（AES-256 sparsebundle）的挂载助手。
  * 模板不再明文躺在 /usr/local/etc/fpcprint，而是放在只有 root 能读的
@@ -442,6 +445,82 @@ static void handle_capture(const char *path)
         logmsg("常驻匹配未通过 最优 %.4f（质量 %.3f）", score, q);
     }
     free(img);
+}
+
+/* ---------------------------------------------- 睡眠 / 唤醒：正确让出 USB
+ *
+ * 背景（2026-12-02 实测）：入睡阶段 FPC 传感器 endpoint 0x82 连续 36 次
+ * timeout（0xe00002d6），拖住电源状态切换。根因是常驻 fpccap --loop 在
+ * 系统睡眠时仍持有 USB 独占，内核在设备断电后还在等它的 pending 读。
+ *
+ * 做法：注册系统电源通知，睡眠前让常驻采集进程正常退出并释放 USB，
+ * 唤醒后删掉 pause 文件让 worker_thread 自动重新布防。全程用户态，
+ * 不加载 kext、不碰内核，不会引入 kernel panic。
+ *
+ * 复用WORKER_PAUSE：录入会话也用它让出设备，语义一致（"此刻不要占着传感器"），
+ * 且 worker_thread 已有 5 分钟过期回收兜底，不会因一次漏删而永久瘫痪。
+ */
+static io_connect_t g_powerNotifier = IO_OBJECT_NULL;
+static io_object_t  g_powerNotifObj = IO_OBJECT_NULL;   /* IORegisterForSystemPower 要求非 NULL 出参，传 NULL 会崩 */
+
+static void powerCallback(void *refcon, io_service_t service,
+                          natural_t messageType, void *messageArgument)
+{
+    (void)refcon; (void)service;
+
+    switch (messageType) {
+        case kIOMessageSystemWillSleep: {
+            logmsg("系统即将睡眠：让出 FPC USB 设备");
+            /* 建 pause 文件：worker_thread 内层循环每 500ms 检查一次，
+             * 会立即 kill 常驻 fpccap 并停在外层，睡眠期间不再重启。 */
+            FILE *p = fopen(WORKER_PAUSE, "w");
+            if (p) { fputs("sleep\n", p); fclose(p); }
+
+            /* 主动 SIGTERM 结束常驻采集进程，给 1.5s 宽限后 SIGKILL。
+             * fpccap 没有 SIGTERM handler，进程退出时内核会回收它持有的
+             * IOUSBHost user client——USB 独占一定被释放，无需它自己 close。
+             * ECHILD = worker_thread 已抢先回收，同样说明进程已退出。 */
+            pid_t wp = g_worker_pid;
+            if (wp > 0) {
+                kill(wp, SIGTERM);
+                for (int i = 0; i < 30; i++) {
+                    int st = 0;
+                    pid_t r = waitpid(wp, &st, WNOHANG);
+                    if (r == wp || (r < 0 && errno == ECHILD)) { wp = 0; break; }
+                    usleep(50000);
+                }
+                if (wp > 0) kill(wp, SIGKILL);
+            }
+            IOAllowPowerChange(g_powerNotifier, (long)messageArgument);
+            break;
+        }
+        case kIOMessageSystemWillPowerOn:
+        case kIOMessageSystemHasPoweredOn:
+            logmsg("系统已唤醒：恢复 FPC 常驻布防");
+            unlink(WORKER_PAUSE);   /* worker_thread 检测到后 1 秒内重新拉起 */
+            break;
+        default:
+            break;
+    }
+}
+
+static void *power_thread(void *arg)
+{
+    (void)arg;
+    /* 标准顺序：IORegisterForSystemPower 填充 notify 端口，
+     * 再把它的 runloop source 挂到本线程，最后跑 CFRunLoop 等回调。 */
+    IONotificationPortRef notify = NULL;
+    g_powerNotifier = IORegisterForSystemPower(NULL, &notify, powerCallback, &g_powerNotifObj);
+    if (!g_powerNotifier || !notify) {
+        logmsg("系统电源通知注册失败（睡眠期 USB 超时问题仍会存在）");
+        return NULL;
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(),
+                       IONotificationPortGetRunLoopSource(notify),
+                       kCFRunLoopDefaultMode);
+    logmsg("系统电源通知已注册：睡眠让出 USB / 唤醒重新布防");
+    CFRunLoopRun();   /* 常驻，回调在此线程串行执行 */
+    return NULL;
 }
 
 /* 常驻会话：拉起 fpccap --loop，读它的 CAPTURED 行。
@@ -1085,7 +1164,10 @@ int main(int argc, char **argv)
     const char *sockpath = getenv("FPC_SOCK");
     if (!sockpath) sockpath = FPC_SOCK_PATH;
 
-    g_lockfd = open("/tmp/.fpcd.lock", O_CREAT | O_RDWR, 0600);
+    /* lock 路径允许环境变量覆盖，便于隔离测试；生产默认不变 */
+    const char *lockpath = getenv("FPC_LOCK");
+    if (!lockpath || !*lockpath) lockpath = "/tmp/.fpcd.lock";
+    g_lockfd = open(lockpath, O_CREAT | O_RDWR, 0600);
     if (g_lockfd < 0) { perror("lock"); return 1; }
 
     unlink(sockpath);
@@ -1121,6 +1203,13 @@ int main(int argc, char **argv)
         logmsg("常驻会话线程创建失败");
     else
         pthread_detach(wt);
+
+    /* 睡眠/唤醒：睡眠前让常驻采集进程释放 USB，唤醒后自动重新布防 */
+    pthread_t pt;
+    if (pthread_create(&pt, NULL, power_thread, NULL) != 0)
+        logmsg("电源通知线程创建失败（睡眠期 USB 超时问题仍会存在）");
+    else
+        pthread_detach(pt);
 
     for (;;) {
         int fd = accept(srv, NULL, NULL);
